@@ -58,6 +58,11 @@
 
 REXCVAR_DEFINE_BOOL(present_render_pass_clear, true, "UI/Presenter",
                     "Clear render pass during presentation");
+REXCVAR_DEFINE_BOOL(present_lock_to_refresh, true, "UI/Presenter",
+                    "With a frame limit and display timing: make the frame cadence a whole "
+                    "number of display refreshes (30 FPS on 120 Hz = 4 refreshes, 30.1 FPS) and "
+                    "aim slightly before a refresh, instead of exactly 1/limit; removes the "
+                    "25/41 ms judder from drifting across refresh boundaries");
 REXCVAR_DEFINE_BOOL(present_late_resync, true, "UI/Presenter",
                     "With a frame limit and display timing: show a frame that missed its slot "
                     "about 16 ms (whole display refreshes) later and restart the cadence from "
@@ -1750,6 +1755,22 @@ void VulkanPresenter::PollPresentationTiming() {
         REXLOG_INFO("FramePacer late-resync lead={:.2f} ms (display refresh {:.2f} ms)",
                     double(lead) / 1e6, double(display_refresh_ns_) / 1e6);
       }
+    }
+    // Refresh-locked cadence (frame_pacer.h SetDisplayRefresh). Ignore the
+    // driver's nanosecond jitter: only a change of more than 50 us (or on/off)
+    // re-aligns the pacer, which otherwise would happen every second.
+    const uint64_t refresh =
+        REXCVAR_GET(present_lock_to_refresh) && display_refresh_ns_ >= 2'000'000 &&
+                display_refresh_ns_ <= 50'000'000
+            ? display_refresh_ns_
+            : 0;
+    const uint64_t previous_refresh = frame_pacer().display_refresh();
+    const uint64_t refresh_change =
+        refresh > previous_refresh ? refresh - previous_refresh : previous_refresh - refresh;
+    if (!refresh != !previous_refresh || refresh_change > 50'000) {
+      frame_pacer().SetDisplayRefresh(refresh);
+      REXLOG_INFO("FramePacer refresh-locked cadence: refresh={:.3f} ms period={:.3f} ms",
+                  double(refresh) / 1e6, double(frame_pacer().period()) / 1e6);
     }
   }
   // Bounded, nonblocking query on the same owner that exclusively uses the

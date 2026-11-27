@@ -54,7 +54,31 @@ class FramePacer {
   // instead of ~67 ms.
   void SetLateResyncLead(uint64_t ns) noexcept { late_resync_lead_ns_ = ns; }
   uint64_t late_resync_lead() const noexcept { return late_resync_lead_ns_; }
+  // The display's refresh duration (VK_GOOGLE_display_timing), 0 = unknown.
+  // With it, the cadence becomes a whole number of refreshes (30 FPS on a
+  // 120 Hz panel: 4 x 8.30 ms = 33.2 ms) instead of exactly 1/fps. 1/30 s is
+  // 0.13 ms longer than 4 refreshes, so the old targets drifted across refresh
+  // boundaries and ~11% of frames were shown after 25 or 41.5 ms instead of
+  // 33.2 (measured on a Dimensity 8300): visible judder at a "steady" 30 FPS.
+  void SetDisplayRefresh(uint64_t ns) noexcept {
+    if (ns == display_refresh_ns_) return;
+    display_refresh_ns_ = ns;
+    phase_observed_ = false;  // Re-align targets to the new refresh grid.
+  }
+  uint64_t display_refresh() const noexcept { return display_refresh_ns_; }
+  // The refresh-locked period, or 0 when the cap is not within 3% of a whole
+  // number of refreshes (or there is no cap or refresh).
+  uint64_t locked_period() const noexcept {
+    if (!fps_ || !display_refresh_ns_ || minimum_interval_ns_ > kSecond / fps_) return 0;
+    const uint64_t nominal = kSecond / fps_;
+    const uint64_t count = (nominal + display_refresh_ns_ / 2) / display_refresh_ns_;
+    if (!count) return 0;
+    const uint64_t locked = count * display_refresh_ns_;
+    const uint64_t difference = locked > nominal ? locked - nominal : nominal - locked;
+    return difference * 100 <= nominal * 3 ? locked : 0;
+  }
   uint64_t period() const noexcept {
+    if (const uint64_t locked = locked_period()) return locked;
     return std::max(fps_?kSecond/fps_:uint64_t{0},minimum_interval_ns_);
   }
   void Reset() noexcept {
@@ -79,11 +103,14 @@ class FramePacer {
       if (next_ns_) ++missed_slots_;
       next_ns_ = now_ns >= period - lead ? now_ns - (period - lead) : now_ns;
       fraction_ = 0;
+      // The restarted grid has an arbitrary phase against the display's
+      // refreshes; let the next display feedback align it again.
+      if (locked_period()) phase_observed_ = false;
     }
     // At most one interval of display lead. CPU admission and timed display
     // use this SAME slot, not two independently advancing clocks.
     attempt_ = {next_ns_, next_ns_ > now_ns ? next_ns_ - now_ns : 0,
-                Add(next_ns_, period + (fps_ && minimum_interval_ns_ <= kSecond/fps_ && fraction_ + kSecond % fps_ >= fps_ ? 1 : 0)),
+                Add(next_ns_, period + (fps_ && minimum_interval_ns_ <= kSecond/fps_ && !locked_period() && fraction_ + kSecond % fps_ >= fps_ ? 1 : 0)),
                 fps_, generation_};
     return attempt_;
   }
@@ -115,7 +142,7 @@ class FramePacer {
     attempt_.generation = 0;  // A queue receipt can consume an attempt only once.
     const uint64_t whole = this->period();
     if (!whole) return;
-    const bool rational_cap = fps_ && minimum_interval_ns_ <= kSecond/fps_;
+    const bool rational_cap = fps_ && minimum_interval_ns_ <= kSecond/fps_ && !locked_period();
     if(rational_cap)fraction_ += uint32_t(kSecond%fps_);else fraction_=0;
     const uint64_t period=whole+(rational_cap&&fraction_>=fps_?1:0);
     if(rational_cap)fraction_%=fps_;
@@ -137,6 +164,16 @@ class FramePacer {
     const uint64_t floor = std::max(next_ns_, now_ns);
     const uint64_t elapsed = floor - actual_host_ns;
     if (elapsed > 3 * kSecond) return false;
+    if (const uint64_t locked = locked_period()) {
+      // Refresh-locked: slots (and so display targets, slot + period) land a
+      // half refresh BEFORE a refresh of the observed phase. A target exactly
+      // on a refresh was pushed to the following one by small timing jitter.
+      const uint64_t periods = elapsed / locked + 1;
+      next_ns_ = Add(actual_host_ns, periods * locked - display_refresh_ns_ / 2);
+      fraction_ = 0;
+      phase_observed_ = true;
+      return true;
+    }
     const uint64_t periods = (elapsed / kSecond) * fps_ +
                             ((elapsed % kSecond) * fps_) / kSecond + 1;
     const uint64_t remainder = periods * (kSecond % fps_);
@@ -155,6 +192,7 @@ class FramePacer {
   uint32_t fraction_ = 0;
   uint64_t minimum_interval_ns_=0;
   uint64_t late_resync_lead_ns_ = 0;
+  uint64_t display_refresh_ns_ = 0;
   uint64_t next_ns_ = 0;
   uint64_t last_observed_ns_ = 0;
   uint64_t last_queued_display_target_ns_ = 0;
