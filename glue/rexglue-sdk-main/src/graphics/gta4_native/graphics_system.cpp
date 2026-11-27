@@ -620,6 +620,13 @@ REXCVAR_DEFINE_UINT32(
 REXCVAR_DEFINE_UINT32(
     gta4_native_texture_memory_limit_mb, 0, "GTA IV/Graphics/Native Renderer",
     "Optional native texture heap budget cap in MiB (0 uses the Vulkan driver budget)");
+REXCVAR_DEFINE_BOOL(gta4_disable_color_filter, false, "GTA IV/Graphics/Post-Processing",
+                    "Remove the grey/brown colour grade of the final composite: no desaturation, "
+                    "contrast curve, colour tint or dark-area colour shift (exposure and "
+                    "brightness adaptation are kept)");
+REXCVAR_DEFINE_BOOL(gta4_disable_bloom, false, "GTA IV/Graphics/Post-Processing",
+                    "Remove the bloom glow from the final composite (its strength becomes 0; "
+                    "the bloom passes still run, so this is not a performance setting)");
 
 namespace rex::graphics::gta4_native {
 namespace {
@@ -2785,6 +2792,45 @@ uint32_t LoadGuestWord(std::span<const uint8_t> bytes, size_t offset) {
 
 uint32_t LoadGuestWord(const std::vector<uint8_t>& bytes, size_t offset) {
   return LoadGuestWord(std::span<const uint8_t>(bytes), offset);
+}
+
+// The final composite shaders (rage_postfx and its DOF, motion-blur and TLAD
+// film-grain variants) read four consecutive pixel constants: ToneMapParams
+// (x bloom threshold, y adaptation, z bloom strength), deSatContrastGamma
+// (x saturation, z contrast exponent + 1), ColorCorrect (xyz tint, doubled in
+// the shader) and ColorShift (xyz dark-area tint, w its luminance scale). The
+// first register differs per compiled variant; from the recovered sources in
+// LibertyRecompLib/shader_overrides (manifest hashes). 0 = not a composite.
+constexpr uint32_t PostFxGradeBaseRegister(uint64_t pixel_shader_hash) {
+  switch (pixel_shader_hash) {
+    case 0xF6AEB9A606561C54ull:
+      return 209;
+    case 0x2EAEDEB9125948C2ull:
+    case 0x53906ADBE74441C6ull:
+    case 0x54FABC991DB485C8ull:
+    case 0x5D2A71133DA823F7ull:
+    case 0x67C1FB770BB55E69ull:
+    case 0x7756A65D296806FFull:
+    case 0x79044EA1461439CAull:
+    case 0x9568A3A7BD3CDE18ull:
+    case 0x9649029E1999BEA9ull:
+    case 0xCC0C2F3146CCC96Eull:
+      return 212;
+    case 0x069287E9B706AA14ull:
+    case 0x6533D90E6317B046ull:
+    case 0x8F2ECB251AE7FE9Aull:
+    case 0x94CC5AF0E2FF5B08ull:
+    case 0xB44879A571332324ull:
+    case 0xC5D3E7806E478A16ull:
+    case 0xD3B2B2125BC24911ull:
+    case 0xE4AF188ACBDA7362ull:
+    case 0xE51D9DD95A333D92ull:
+    case 0xEE75C9F6AA1AB16Aull:
+    case 0xFE2FC0894C018D11ull:
+      return 217;
+    default:
+      return 0;
+  }
 }
 
 std::optional<uint32_t> DeferredLocalLightConstantBase(std::string_view vertex_shader_filename) {
@@ -8337,6 +8383,54 @@ bool Gta4NativeGraphicsSystem::ApplyShaderConstantDelta(NativeCommand& command, 
         if (boolean_result.status != ConstantApplyStatus::kApplied) {
           return false;
         }
+      }
+    }
+  }
+
+  // gta4_disable_color_filter / gta4_disable_bloom: for the final composite
+  // draw only, replace the grade constants with neutral values in the worker's
+  // constant state, before this draw takes its constant snapshot, so every
+  // upload path sees them. Kept fields (bloom threshold, adaptation) come from
+  // the state as the game set it. Unused registers for any other shader.
+  if (command.type == CommandType::kDrawPrimitive ||
+      command.type == CommandType::kDrawPrimitiveUp ||
+      command.type == CommandType::kDrawIndexedPrimitive) {
+    const NativeShader* grade_pixel = pipeline_state_.pixel_shader_resource;
+    const uint32_t grade_register = grade_pixel ? PostFxGradeBaseRegister(grade_pixel->hash) : 0;
+    const bool no_color_filter = grade_register && REXCVAR_GET(gta4_disable_color_filter);
+    const bool no_bloom = grade_register && REXCVAR_GET(gta4_disable_bloom);
+    if ((no_color_filter || no_bloom) &&
+        (grade_register + 4) * 16 <= state.pixel_constants.byte_size()) {
+      // Guest-endian (big-endian) float4 x4: ToneMapParams, deSatContrastGamma,
+      // ColorCorrect, ColorShift.
+      ConstantPayloadDelta grade;
+      grade.ranges.push_back({grade_register * 16, 0, 64});
+      grade.payload.assign(state.pixel_constants.canonical().begin() + grade_register * 16,
+                           state.pixel_constants.canonical().begin() + grade_register * 16 + 64);
+      const auto set = [&grade](uint32_t vector, uint32_t component, float value) {
+        const uint32_t word = __builtin_bswap32(std::bit_cast<uint32_t>(value));
+        std::memcpy(grade.payload.data() + vector * 16 + component * 4, &word, sizeof(word));
+      };
+      if (no_bloom) set(0, 2, 0.0f);  // ToneMapParams.z: bloom strength
+      if (no_color_filter) {
+        // out = lerp(ColorShift.rgb * w * lum, saturated, saturate(w * lum))
+        //       * 2 * ColorCorrect.rgb * lum^(contrast - 1)
+        set(1, 0, 1.0f);  // saturation x1
+        set(1, 2, 1.0f);  // contrast exponent: lum^0
+        set(2, 0, 0.5f);  // colour correction x(2 * 0.5)
+        set(2, 1, 0.5f);
+        set(2, 2, 0.5f);
+        set(3, 0, 0.0f);  // no dark-area tint ...
+        set(3, 1, 0.0f);
+        set(3, 2, 0.0f);
+        set(3, 3, 10000.0f);  // ... and the full colour from luminance 1e-4 up
+      }
+      const ConstantApplyResult grade_result = state.pixel_constants.Apply(grade, content_hash, consume);
+      if (!grade_result) {
+        return false;
+      }
+      if (grade_result.changed) {
+        pixel_result.changed = true;
       }
     }
   }
