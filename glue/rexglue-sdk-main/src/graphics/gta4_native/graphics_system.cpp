@@ -3010,6 +3010,10 @@ struct LongFrameCounters {
   // of the detile/convert/decode loop alone (the rest is lookup and setup).
   std::atomic<uint64_t> texture_captures_decoded{0};
   std::atomic<uint64_t> texture_convert_ticks{0};
+  // The same time by kind (pixel decode, DXT1 -> ASTC, block copy) and by
+  // subresource size (< 1024 blocks, < 4096, larger).
+  std::array<std::atomic<uint64_t>, 3> texture_convert_kind_ticks{};
+  std::array<std::atomic<uint64_t>, 3> texture_convert_size_ticks{};
   // Recorder (PublishFrame -> ClearGuestOutput callback) phases. The time not
   // in any phase is the presenter's own work around the callback (image
   // acquire / present).
@@ -6319,14 +6323,32 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
       // are split into row strips across the decode pool's worker threads; the
       // title thread works too and continues when every strip is done.
       NativeBcDecodePool& convert_pool = NativeBcDecodePool::Get();
-      const uint64_t long_frame_convert_begin = rex::chrono::Clock::QueryHostTickCount();
-      const auto long_frame_convert_record = MakeScopeExit([long_frame_convert_begin] {
-        g_long_frame.texture_convert_ticks.fetch_add(
-            rex::chrono::Clock::QueryHostTickCount() - long_frame_convert_begin,
-            std::memory_order_relaxed);
-      });
       const uint64_t convert_blocks = uint64_t(copy_block_width) * copy_block_height * mip_depth;
-      if (convert_blocks >= 4096 && copy_block_height >= 8 && convert_pool.worker_count() > 0) {
+      // Work per block: decoding to pixels (DXT3/DXT5 to RGBA8, CTX1, DXN...)
+      // is expensive, the DXT1 -> ASTC rewrite moderate, a block copy cheap.
+      // Only subresources of 4096+ blocks (256x256) used to be split, so every
+      // smaller texture and every smaller mip was converted serially on the
+      // title thread while the workers idled (~0.5 ms per texture, 139 ms for
+      // 284 textures when entering a new area). Expensive work is now split
+      // from 512 blocks, the ASTC rewrite from 1024; copies keep 4096, where
+      // waking the workers would cost more than it saves.
+      const uint32_t convert_kind = convert_block_to_pixels ? 0 : transcode_dxt1_astc ? 1 : 2;
+      const uint64_t parallel_min_blocks = convert_kind == 0 ? 512 : convert_kind == 1 ? 1024 : 4096;
+      const uint32_t parallel_min_rows = convert_kind == 2 ? 8 : 4;
+      const uint32_t convert_size = convert_blocks < 1024 ? 0 : convert_blocks < 4096 ? 1 : 2;
+      const uint64_t long_frame_convert_begin = rex::chrono::Clock::QueryHostTickCount();
+      const auto long_frame_convert_record =
+          MakeScopeExit([long_frame_convert_begin, convert_kind, convert_size] {
+            const uint64_t ticks =
+                rex::chrono::Clock::QueryHostTickCount() - long_frame_convert_begin;
+            g_long_frame.texture_convert_ticks.fetch_add(ticks, std::memory_order_relaxed);
+            g_long_frame.texture_convert_kind_ticks[convert_kind].fetch_add(
+                ticks, std::memory_order_relaxed);
+            g_long_frame.texture_convert_size_ticks[convert_size].fetch_add(
+                ticks, std::memory_order_relaxed);
+          });
+      if (convert_blocks >= parallel_min_blocks && copy_block_height >= parallel_min_rows &&
+          convert_pool.worker_count() > 0) {
         const uint32_t strips =
             std::min<uint32_t>(copy_block_height / 2, uint32_t(convert_pool.worker_count() + 1) * 4);
         const uint32_t rows_per_strip = (copy_block_height + strips - 1) / strips;
@@ -7271,6 +7293,11 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
             const uint64_t texture_capture_ticks = take(g_long_frame.texture_capture_ticks);
             const uint64_t texture_captures_decoded = take(g_long_frame.texture_captures_decoded);
             const uint64_t texture_convert_ticks = take(g_long_frame.texture_convert_ticks);
+            uint64_t convert_kind_ticks[3], convert_size_ticks[3];
+            for (size_t i = 0; i < 3; ++i) {
+              convert_kind_ticks[i] = take(g_long_frame.texture_convert_kind_ticks[i]);
+              convert_size_ticks[i] = take(g_long_frame.texture_convert_size_ticks[i]);
+            }
             const uint64_t rt_setup_ticks = take(g_long_frame.rt_setup_ticks);
             const uint64_t rt_completion_ticks = take(g_long_frame.rt_completion_ticks);
             const uint64_t rt_gpu_wait_ticks = take(g_long_frame.rt_gpu_wait_ticks);
@@ -7377,7 +7404,8 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                     "gta4-long-frame-detail: frame={} render: setup={:.1f} gpu-wait={:.1f} "
                     "completion={:.1f} textures={:.1f} record={:.1f} finish={:.1f} "
                     "present={:.1f} on-cpu={:.1f}ms | title: on-cpu={:.1f}ms queue-full={}/{:.1f}ms "
-                    "dxt-decoded={} convert={:.1f}ms | worker: shaders={}/{:.1f}ms | "
+                    "dxt-decoded={} convert={:.1f}ms (decode/astc/copy {:.1f}/{:.1f}/{:.1f}, "
+                    "small/mid/large {:.1f}/{:.1f}/{:.1f}) | worker: shaders={}/{:.1f}ms | "
                     "io: {} reads {:.2f}MB {:.1f}ms slowest={:.1f}ms | faults: major={} minor={} | {}",
                     present.submitted_frame, double(rt_setup_ticks) * ms_per_tick,
                     double(rt_gpu_wait_ticks) * ms_per_tick,
@@ -7386,7 +7414,13 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                     double(rt_finish_ticks) * ms_per_tick, rt_present_ms, render_cpu_report,
                     title_cpu_report, title_queue_waits,
                     double(title_queue_wait_ticks) * ms_per_tick, texture_captures_decoded,
-                    double(texture_convert_ticks) * ms_per_tick, shader_registrations,
+                    double(texture_convert_ticks) * ms_per_tick,
+                    double(convert_kind_ticks[0]) * ms_per_tick,
+                    double(convert_kind_ticks[1]) * ms_per_tick,
+                    double(convert_kind_ticks[2]) * ms_per_tick,
+                    double(convert_size_ticks[0]) * ms_per_tick,
+                    double(convert_size_ticks[1]) * ms_per_tick,
+                    double(convert_size_ticks[2]) * ms_per_tick, shader_registrations,
                     double(shader_registration_ticks) * ms_per_tick, io_reads,
                     double(io_bytes) / 1048576.0, double(io_service_ns) / 1e6,
                     double(io_slowest_ns) / 1e6, major_report, minor_report, cpu_state);
@@ -18935,9 +18969,49 @@ bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInf
   }
   // Unsupported tuples cannot recover by evicting textures or waiting for GPU
   // work. Keep capability rejection outside the memory-pressure retry loop.
-  if (!ui::vulkan::util::IsImageCreateInfoSupported(vulkan_device, image_info)) {
-    return false;
+  // Same checks as ui::vulkan::util::IsImageCreateInfoSupported, but the
+  // driver query is cached per {format, type, tiling, usage, flags}: streaming
+  // creates hundreds of images per area and the answer never changes.
+  {
+    if (image_info.pNext) {
+      return false;
+    }
+    const std::array<uint32_t, 5> format_key = {uint32_t(image_info.format),
+                                                uint32_t(image_info.imageType),
+                                                uint32_t(image_info.tiling), image_info.usage,
+                                                image_info.flags};
+    auto format_it = texture_image_format_cache_.find(format_key);
+    if (format_it == texture_image_format_cache_.end()) {
+      VkImageFormatProperties queried{};
+      std::optional<VkImageFormatProperties> entry;
+      if (vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceImageFormatProperties(
+              vulkan_device->physical_device(), image_info.format, image_info.imageType,
+              image_info.tiling, image_info.usage, image_info.flags, &queried) == VK_SUCCESS) {
+        entry = queried;
+      }
+      format_it = texture_image_format_cache_.emplace(format_key, entry).first;
+    }
+    if (!format_it->second) {
+      return false;
+    }
+    const VkImageFormatProperties& limits = *format_it->second;
+    if (!image_info.extent.width || !image_info.extent.height || !image_info.extent.depth ||
+        image_info.extent.width > limits.maxExtent.width ||
+        image_info.extent.height > limits.maxExtent.height ||
+        image_info.extent.depth > limits.maxExtent.depth || !image_info.mipLevels ||
+        image_info.mipLevels > limits.maxMipLevels || !image_info.arrayLayers ||
+        image_info.arrayLayers > limits.maxArrayLayers ||
+        (limits.sampleCounts & image_info.samples) == 0) {
+      return false;
+    }
   }
+  if (!texture_memory_properties_) {
+    VkPhysicalDeviceMemoryProperties queried{};
+    vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceMemoryProperties(
+        vulkan_device->physical_device(), &queried);
+    texture_memory_properties_ = queried;
+  }
+  const VkPhysicalDeviceMemoryProperties& memory_properties = *texture_memory_properties_;
   if (next_native_image_lifetime_ == std::numeric_limits<uint64_t>::max()) {
     return false;
   }
@@ -18984,9 +19058,6 @@ bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInf
       image.resource.vma_allocation = vma_allocation;
       image.memory_type = allocation_result.memoryType;
       image.allocation_size = allocation_result.size;
-      VkPhysicalDeviceMemoryProperties memory_properties{};
-      vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceMemoryProperties(
-          vulkan_device->physical_device(), &memory_properties);
       image.memory_heap = image.memory_type < memory_properties.memoryTypeCount
                               ? memory_properties.memoryTypes[image.memory_type].heapIndex
                               : UINT32_MAX;
@@ -19016,9 +19087,6 @@ bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInf
             vulkan_device, image_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal,
             image.resource.image, image.resource.memory, &image.memory_type,
             &image.allocation_size)) {
-      VkPhysicalDeviceMemoryProperties memory_properties{};
-      vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceMemoryProperties(
-          vulkan_device->physical_device(), &memory_properties);
       image.memory_heap = image.memory_type < memory_properties.memoryTypeCount
                               ? memory_properties.memoryTypes[image.memory_type].heapIndex
                               : UINT32_MAX;

@@ -2832,6 +2832,14 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   // reclaimer frees images on its own thread. Destroyed after every texture.
   VmaAllocator texture_vma_allocator_ = nullptr;
   bool texture_vma_allocator_failed_ = false;
+  // Recorder-thread caches for texture creation: the driver's image format
+  // limits per (format, type, tiling, usage, flags) - nullopt when that tuple
+  // is unsupported - and the device memory properties. Both are constant for
+  // the device; asking the driver for every new texture added up during
+  // streaming bursts (hundreds of new textures in one frame).
+  std::map<std::array<uint32_t, 5>, std::optional<VkImageFormatProperties>>
+      texture_image_format_cache_;
+  std::optional<VkPhysicalDeviceMemoryProperties> texture_memory_properties_;
   uint64_t texture_vma_allocation_count_ = 0;
   std::vector<std::unique_ptr<NativeSurfaceImage>> native_surface_images_;
   std::unordered_map<uint32_t, std::vector<NativeSurfaceImage*>> surface_images_by_handle_;
