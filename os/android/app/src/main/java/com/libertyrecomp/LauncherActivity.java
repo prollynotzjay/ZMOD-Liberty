@@ -638,6 +638,12 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_frame_limit"},
                     new String[] {"Default", "30 FPS", "40 FPS", "60 FPS", "Unlocked"},
                     new String[] {"30", "40", "60", "0"}),
+            new GraphicsSetting("Texture streaming",
+                    "Smooth spreads new textures over a few frames when entering an area: no "
+                            + "freeze, but objects appear a moment later",
+                    new String[] {"gta4_native_texture_create_budget_ms"},
+                    new String[] {"Default", "All at once", "Smooth"},
+                    new String[] {"0", "8"}),
             new GraphicsSetting("Frame timing",
                     "Smoother shows nearly every frame on time (less judder) at about 8 ms more "
                             + "input delay on a 120 Hz screen",

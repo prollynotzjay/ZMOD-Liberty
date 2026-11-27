@@ -2841,6 +2841,12 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
       texture_image_format_cache_;
   std::optional<VkPhysicalDeviceMemoryProperties> texture_memory_properties_;
   uint64_t texture_vma_allocation_count_ = 0;
+  // gta4_native_texture_create_budget_ms (recorder thread): the frame whose
+  // budget is being spent, the ticks spent creating new guest texture images
+  // in it, and whether the last GetOrCreateTextureImage call deferred one.
+  uint64_t texture_create_budget_frame_ = UINT64_MAX;
+  uint64_t texture_create_spent_ticks_ = 0;
+  bool last_texture_deferred_ = false;
   std::vector<std::unique_ptr<NativeSurfaceImage>> native_surface_images_;
   std::unordered_map<uint32_t, std::vector<NativeSurfaceImage*>> surface_images_by_handle_;
   struct NativeTextureReadback {

@@ -277,6 +277,15 @@ REXCVAR_DEFINE_BOOL(gta4_native_ubo_shared_constants, true, "GTA IV/Graphics/Nat
 REXCVAR_DEFINE_BOOL(gta4_native_gpu_detile, true, "GTA IV/Graphics/Native Renderer",
                     "Capture textures as raw guest bytes and untile/byte-swap them on the GPU "
                     "(compute) instead of on the capturing title thread");
+REXCVAR_DEFINE_UINT32(gta4_native_texture_create_budget_ms, 0, "GTA IV/Graphics/Native Renderer",
+                      "Most milliseconds per frame the recorder spends creating new streamed "
+                      "texture images (0 = no limit). Entering a new area creates ~400 at once "
+                      "(~70 ms on Mali); with a budget the rest are created on the next frames "
+                      "and draws using them appear a few frames later instead of a freeze")
+    .range(0, 100);
+REXCVAR_DEFINE_BOOL(gta4_native_gpu_dxt1_astc, true, "GTA IV/Graphics/Native Renderer",
+                    "With gta4_native_gpu_detile and DXT1-as-ASTC: rewrite DXT1 blocks as ASTC in "
+                    "the GPU detile shader instead of on the capturing title thread");
 REXCVAR_DEFINE_BOOL(gta4_native_gpu_detile_validate, false, "GTA IV/Diagnostics",
                     "Also convert GPU-detiled textures on the CPU and compare the results once "
                     "the frame has completed");
@@ -3050,6 +3059,7 @@ struct LongFrameCounters {
   std::atomic<uint64_t> pipeline_wait_ticks{0};
   std::atomic<uint64_t> texture_allocations{0};
   std::atomic<uint64_t> texture_allocation_ticks{0};
+  std::atomic<uint64_t> textures_deferred{0};
   std::atomic<uint64_t> texture_captures{0};
   std::atomic<uint64_t> texture_capture_ticks{0};
   // Of those captures: the ones decoded on the CPU (DXT on Mali), and the time
@@ -6128,14 +6138,20 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
   // GPU detiling: plain block copies of 4-16 byte blocks (CopySwapBlock);
   // block-to-pixel and DXT3A conversions and font candidates (identified by
   // their converted bytes) stay on the CPU.
+  // DXT1 -> ASTC (8-byte blocks in, 16-byte blocks out) is a per-block rewrite
+  // the shader also does (flag bit 13), so the title thread only copies the
+  // raw bytes; on Mali it was most of the area-entry texture stall.
+  const bool gpu_astc = transcode_dxt1_astc && REXCVAR_GET(gta4_native_gpu_dxt1_astc) &&
+                        guest_bytes_per_block == 8 && host_bytes_per_block == 16;
   const bool gpu_detile =
       !t_force_cpu_texture_detile && REXCVAR_GET(gta4_native_gpu_detile) &&
       texture_detile_available_.load(std::memory_order_acquire) && !vector_font_candidate &&
       base_format != xenos::TextureFormat::k_CTX1 && base_format != xenos::TextureFormat::k_DXN &&
       base_format != xenos::TextureFormat::k_DXT5A &&
-      base_format != xenos::TextureFormat::k_DXT3A && !IsDecodedDxtFormat(base_format) &&
-      guest_bytes_per_block == host_bytes_per_block && host_bytes_per_block >= 4 &&
-      host_bytes_per_block <= 16;
+      base_format != xenos::TextureFormat::k_DXT3A &&
+      (gpu_astc || (!IsDecodedDxtFormat(base_format) &&
+                    guest_bytes_per_block == host_bytes_per_block && host_bytes_per_block >= 4 &&
+                    host_bytes_per_block <= 16));
   const bool cpu_convert = !gpu_detile || REXCVAR_GET(gta4_native_gpu_detile_validate);
   std::vector<uint8_t> raw_payload;
   std::vector<NativeTextureResource::DetileJob> detile_jobs;
@@ -6256,7 +6272,8 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
           job.pitch_h = guest_extent.block_pitch_h;
           job.pitch_v = guest_extent.block_pitch_v;
           job.flags = (info.is_tiled ? 1u : 0u) | (is_3d ? 2u : 0u) |
-                      ((uint32_t(info.endianness) & 3u) << 4) | (guest_bytes_per_block_log2 << 8);
+                      ((uint32_t(info.endianness) & 3u) << 4) | (guest_bytes_per_block_log2 << 8) |
+                      (gpu_astc ? 1u << 13 : 0u);
           job.packed_x = packed_offset_x;
           job.packed_y = packed_offset_y;
           job.destination_pitch = host_extent.block_pitch_h;
@@ -7335,6 +7352,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
             const uint64_t pipeline_wait_ticks = take(g_long_frame.pipeline_wait_ticks);
             const uint64_t texture_allocations = take(g_long_frame.texture_allocations);
             const uint64_t texture_allocation_ticks = take(g_long_frame.texture_allocation_ticks);
+            const uint64_t textures_deferred = take(g_long_frame.textures_deferred);
             const uint64_t texture_captures = take(g_long_frame.texture_captures);
             const uint64_t texture_capture_ticks = take(g_long_frame.texture_capture_ticks);
             const uint64_t texture_captures_decoded = take(g_long_frame.texture_captures_decoded);
@@ -7400,13 +7418,15 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                     "gta4-long-frame: frame={} interval={:.0f}ms handoff-wait={:.1f}ms "
                     "render-thread={:.1f}ms/{}f pipelines-new={} pipeline-wait={:.1f}ms "
                     "pipeline-compile={:.1f}ms textures-new={} texture-alloc={:.1f}ms "
+                    "textures-deferred={} "
                     "title-texture-capture={}/{:.1f}ms",
                     present.submitted_frame, interval_ms,
                     double(now - long_frame_handoff_begin) * ms_per_tick,
                     double(recorder_ticks) * ms_per_tick, recorder_frames, pipeline_creates,
                     double(pipeline_wait_ticks) * ms_per_tick,
                     double(pipeline_compile_ticks) * ms_per_tick, texture_allocations,
-                    double(texture_allocation_ticks) * ms_per_tick, texture_captures,
+                    double(texture_allocation_ticks) * ms_per_tick, textures_deferred,
+                    texture_captures,
                     double(texture_capture_ticks) * ms_per_tick);
                 // Render-thread phases; "present" is the presenter's own work
                 // around the frame callback (image acquire and present).
@@ -19252,6 +19272,7 @@ Gta4NativeGraphicsSystem::NativeTextureImage* Gta4NativeGraphicsSystem::GetOrCre
     }
     return nullptr;
   };
+  last_texture_deferred_ = false;
   if (!texture) {
     return nullptr;
   }
@@ -19280,6 +19301,30 @@ Gta4NativeGraphicsSystem::NativeTextureImage* Gta4NativeGraphicsSystem::GetOrCre
     return existing->second.get();
   }
   protected_texture_generations_.insert(texture->generation);
+  // Creation budget for new streamed (guest snapshot) textures. Render
+  // targets, resolves, packed depth and font atlases are never deferred.
+  const uint32_t create_budget_ms = REXCVAR_GET(gta4_native_texture_create_budget_ms);
+  const bool budgeted = create_budget_ms && !texture->gpu_produced &&
+                        !texture->packed_depth_source && !texture->vector_font_replacement &&
+                        texture->origin == NativeTextureOrigin::kGuestSnapshot;
+  uint64_t create_begin = 0;
+  if (budgeted) {
+    if (texture_create_budget_frame_ != active_texture_frame_) {
+      texture_create_budget_frame_ = active_texture_frame_;
+      texture_create_spent_ticks_ = 0;
+    }
+    const uint64_t budget_ticks =
+        uint64_t(create_budget_ms) * rex::chrono::Clock::QueryHostTickFrequency() / 1000;
+    if (texture_create_spent_ticks_ >= budget_ticks) {
+      last_texture_deferred_ = true;
+      g_long_frame.textures_deferred.fetch_add(1, std::memory_order_relaxed);
+      return nullptr;
+    }
+    create_begin = rex::chrono::Clock::QueryHostTickCount();
+  }
+  const auto charge_budget = MakeScopeExit([this, budgeted, create_begin] {
+    if (budgeted) texture_create_spent_ticks_ += rex::chrono::Clock::QueryHostTickCount() - create_begin;
+  });
   VkFormat format = ConvertTextureFormat(texture->info.format);
   // Set when the GPU cannot sample this BC format (Mali): the payload is
   // decoded to RGBA8 on the CPU before upload instead.
@@ -20540,6 +20585,10 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       const bool required = (command.used_texture_mask & stage_bit) != 0;
       NativeTextureImage* image = required
           ? prepared_image(command.textures[stage]) : nullptr;
+      // Deferred by the creation budget: the draw waits for a later frame
+      // (skipped like a failed binding, but expected, so not logged).
+      const bool image_deferred =
+          required && command.textures[stage] && !image && last_texture_deferred_;
       if (image && command.temporal_scene_binding && command.temporal_scene_stage == stage)
         image = command.temporal_scene_binding;
       if (image == command.temporal_scene_binding && image) {
@@ -20824,7 +20873,7 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       }
       if (NativeBindingFailed(realization)) {
         command.failed_texture_mask |= stage_bit;
-        REXLOG_ERROR(
+        if (!image_deferred) REXLOG_ERROR(
             "gta4-native-cause: point=required-binding-failed frame={} cmd={} stage={} "
             "status={} handle={:08X} generation={} requested-mask={:08X} "
             "image-mask={:08X} sampler-mask={:08X}",
