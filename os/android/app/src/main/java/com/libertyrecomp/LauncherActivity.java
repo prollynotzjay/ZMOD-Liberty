@@ -638,6 +638,12 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_frame_limit"},
                     new String[] {"Default", "30 FPS", "40 FPS", "60 FPS", "Unlocked"},
                     new String[] {"30", "40", "60", "0"}),
+            new GraphicsSetting("Frame timing",
+                    "Smoother shows nearly every frame on time (less judder) at about 8 ms more "
+                            + "input delay on a 120 Hz screen",
+                    new String[] {"present_extra_refresh_lead"},
+                    new String[] {"Default", "Standard", "Smoother"},
+                    new String[] {"false", "true"}),
             new GraphicsSetting("Draw distance", "Mostly costs CPU time",
                     new String[] {"gta4_draw_distance_scale"},
                     new String[] {"Default", "60%", "80%", "100% (console)", "120%"},

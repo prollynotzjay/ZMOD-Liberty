@@ -53,6 +53,14 @@ class FramePacer {
   // waiting another full period: at 30 FPS a small miss then costs ~51 ms
   // instead of ~67 ms.
   void SetLateResyncLead(uint64_t ns) noexcept { late_resync_lead_ns_ = ns; }
+  // Extra display lead added to every display target (0 = none). On a 120 Hz
+  // Mali phone a frame needed ~27-30 ms from queueing to its target to be
+  // shown on time; those queued later were shown a refresh late (a 41.5 ms
+  // frame, then a 25 ms one). One refresh more lead gives nearly every frame
+  // that time, at one refresh of extra input delay. A whole number of
+  // refreshes keeps the refresh-locked targets half a refresh before a refresh.
+  void SetExtraDisplayLead(uint64_t ns) noexcept { extra_display_lead_ns_ = ns; }
+  uint64_t extra_display_lead() const noexcept { return extra_display_lead_ns_; }
   uint64_t late_resync_lead() const noexcept { return late_resync_lead_ns_; }
   // The display's refresh duration (VK_GOOGLE_display_timing), 0 = unknown.
   // With it, the cadence becomes a whole number of refreshes (30 FPS on a
@@ -110,7 +118,7 @@ class FramePacer {
     // At most one interval of display lead. CPU admission and timed display
     // use this SAME slot, not two independently advancing clocks.
     attempt_ = {next_ns_, next_ns_ > now_ns ? next_ns_ - now_ns : 0,
-                Add(next_ns_, period + (fps_ && minimum_interval_ns_ <= kSecond/fps_ && !locked_period() && fraction_ + kSecond % fps_ >= fps_ ? 1 : 0)),
+                Add(next_ns_, period + extra_display_lead_ns_ + (fps_ && minimum_interval_ns_ <= kSecond/fps_ && !locked_period() && fraction_ + kSecond % fps_ >= fps_ ? 1 : 0)),
                 fps_, generation_};
     return attempt_;
   }
@@ -192,6 +200,7 @@ class FramePacer {
   uint32_t fraction_ = 0;
   uint64_t minimum_interval_ns_=0;
   uint64_t late_resync_lead_ns_ = 0;
+  uint64_t extra_display_lead_ns_ = 0;
   uint64_t display_refresh_ns_ = 0;
   uint64_t next_ns_ = 0;
   uint64_t last_observed_ns_ = 0;

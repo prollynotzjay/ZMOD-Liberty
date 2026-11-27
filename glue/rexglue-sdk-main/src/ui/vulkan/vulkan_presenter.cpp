@@ -63,6 +63,10 @@ REXCVAR_DEFINE_BOOL(present_lock_to_refresh, true, "UI/Presenter",
                     "number of display refreshes (30 FPS on 120 Hz = 4 refreshes, 30.1 FPS) and "
                     "aim slightly before a refresh, instead of exactly 1/limit; removes the "
                     "25/41 ms judder from drifting across refresh boundaries");
+REXCVAR_DEFINE_BOOL(present_extra_refresh_lead, false, "UI/Presenter",
+                    "With a frame limit and display timing: aim every frame one display refresh "
+                    "later (+8.3 ms input delay at 120 Hz) so frames finished close to their "
+                    "deadline are not shown a refresh late (the 25/41 ms judder)");
 REXCVAR_DEFINE_BOOL(present_late_resync, true, "UI/Presenter",
                     "With a frame limit and display timing: show a frame that missed its slot "
                     "about 16 ms (whole display refreshes) later and restart the cadence from "
@@ -1764,6 +1768,16 @@ void VulkanPresenter::PollPresentationTiming() {
                 display_refresh_ns_ <= 50'000'000
             ? display_refresh_ns_
             : 0;
+    // Extra display lead (frame_pacer.h SetExtraDisplayLead): one refresh.
+    const uint64_t extra_lead = REXCVAR_GET(present_extra_refresh_lead) ? pacer_refresh : 0;
+    const uint64_t previous_extra_lead = frame_pacer().extra_display_lead();
+    const uint64_t extra_lead_change = extra_lead > previous_extra_lead
+                                           ? extra_lead - previous_extra_lead
+                                           : previous_extra_lead - extra_lead;
+    if (!extra_lead != !previous_extra_lead || extra_lead_change > 50'000) {
+      frame_pacer().SetExtraDisplayLead(extra_lead);
+      REXLOG_INFO("FramePacer extra display lead={:.3f} ms", double(extra_lead) / 1e6);
+    }
     const uint64_t previous_refresh = frame_pacer().display_refresh();
     const uint64_t refresh_change =
         pacer_refresh > previous_refresh ? pacer_refresh - previous_refresh
@@ -2975,7 +2989,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     present_time.presentID = presentation_feedback_.NewID();
     if (pacing.fps && frame_pacer().phase_observed() && presentation_clock_.valid() &&
         pacing.display_target_ns > queue_host_ns &&
-        pacing.display_target_ns-queue_host_ns <= FramePacer::kSecond / pacing.fps) {
+        pacing.display_target_ns - queue_host_ns <=
+            FramePacer::kSecond / pacing.fps + frame_pacer().extra_display_lead()) {
       present_time.desiredPresentTime = presentation_clock_.ToDriver(pacing.display_target_ns);
     }
     present_times.swapchainCount = 1;
