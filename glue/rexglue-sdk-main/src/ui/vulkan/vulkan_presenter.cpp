@@ -58,6 +58,10 @@
 
 REXCVAR_DEFINE_BOOL(present_render_pass_clear, true, "UI/Presenter",
                     "Clear render pass during presentation");
+REXCVAR_DEFINE_BOOL(present_late_resync, true, "UI/Presenter",
+                    "With a frame limit and display timing: show a frame that missed its slot "
+                    "about 16 ms (whole display refreshes) later and restart the cadence from "
+                    "it, instead of a whole frame-limit period later (30 FPS: ~51 ms, not ~67 ms)");
 
 REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_immediate,
 #if REX_PLATFORM_MAC
@@ -1724,6 +1728,23 @@ void VulkanPresenter::PollPresentationTiming() {
                                            &refresh) == VK_SUCCESS)
       display_refresh_ns_ = refresh.refreshDuration;
     last_refresh_query_host_ns_ = after;
+    // Late frames resync onto an early display refresh (frame_pacer.h): the
+    // smallest whole number of refreshes reaching 16 ms (2 at 120 Hz, 1 at
+    // 60 Hz). A simulation with the measured Mali frame times gave the best
+    // balance there: ~51 ms instead of ~68 ms per miss, without the extra
+    // misses a single 8.3 ms refresh caused under heavy load (less slack).
+    // Only a plausible refresh (2-50 ms) from the driver is used.
+    uint64_t lead = 0;
+    if (REXCVAR_GET(present_late_resync) && display_refresh_ns_ >= 2'000'000 &&
+        display_refresh_ns_ <= 50'000'000) {
+      lead = display_refresh_ns_;
+      while (lead < 16'000'000) lead += display_refresh_ns_;
+    }
+    if (lead != frame_pacer().late_resync_lead()) {
+      frame_pacer().SetLateResyncLead(lead);
+      REXLOG_INFO("FramePacer late-resync lead={:.2f} ms (display refresh {:.2f} ms)",
+                  double(lead) / 1e6, double(display_refresh_ns_) / 1e6);
+    }
   }
   // Bounded, nonblocking query on the same owner that exclusively uses the
   // swapchain. A partial result is valid; remaining history waits for next paint.

@@ -46,6 +46,14 @@ class FramePacer {
     if(!minimum_interval_ns_&&!fps_){next_ns_=0;fraction_=0;}
   }
   uint64_t minimum_interval() const noexcept {return minimum_interval_ns_;}
+  // Display lead for a frame that arrives a whole period or more late (a
+  // resync). 0 = one full period, as for normal frames. With the display's
+  // lead of a few display refreshes here (16.7 ms at 60 or 120 Hz), a late
+  // frame is shown that soon and the cadence restarts from it, instead of
+  // waiting another full period: at 30 FPS a small miss then costs ~51 ms
+  // instead of ~67 ms.
+  void SetLateResyncLead(uint64_t ns) noexcept { late_resync_lead_ns_ = ns; }
+  uint64_t late_resync_lead() const noexcept { return late_resync_lead_ns_; }
   uint64_t period() const noexcept {
     return std::max(fps_?kSecond/fps_:uint64_t{0},minimum_interval_ns_);
   }
@@ -62,8 +70,14 @@ class FramePacer {
     const uint64_t period = this->period();
     if (!period) return attempt_ = {0, 0, 0, 0, generation_};
     if (!next_ns_ || (now_ns >= next_ns_ && now_ns - next_ns_ >= period)) {
+      // Normally the display target is slot + period (one period of lead).
+      // On a resync after a miss, place the slot so that target is only the
+      // late-resync lead ahead; Queued() then continues the cadence from it.
+      const uint64_t lead = next_ns_ && late_resync_lead_ns_ && late_resync_lead_ns_ < period
+                                ? late_resync_lead_ns_
+                                : period;
       if (next_ns_) ++missed_slots_;
-      next_ns_ = now_ns;
+      next_ns_ = now_ns >= period - lead ? now_ns - (period - lead) : now_ns;
       fraction_ = 0;
     }
     // At most one interval of display lead. CPU admission and timed display
@@ -140,6 +154,7 @@ class FramePacer {
   uint32_t fps_ = 0;
   uint32_t fraction_ = 0;
   uint64_t minimum_interval_ns_=0;
+  uint64_t late_resync_lead_ns_ = 0;
   uint64_t next_ns_ = 0;
   uint64_t last_observed_ns_ = 0;
   uint64_t last_queued_display_target_ns_ = 0;
