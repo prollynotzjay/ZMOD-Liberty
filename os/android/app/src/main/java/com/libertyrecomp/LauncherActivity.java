@@ -656,6 +656,17 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_motion_blur"},
                     new String[] {"Default", "On", "Off"},
                     new String[] {"true", "false"}),
+            // The settings remove the effect, so "On" (the stock look) is false.
+            new GraphicsSetting("Colour filter",
+                    "The game's grey, washed-out colour grade. Off gives clearer, more "
+                            + "saturated colours. No performance change",
+                    new String[] {"gta4_disable_color_filter"},
+                    new String[] {"Default", "On", "Off"},
+                    new String[] {"false", "true"}),
+            new GraphicsSetting("Bloom", "The glow around lights and the sky. No performance change",
+                    new String[] {"gta4_disable_bloom"},
+                    new String[] {"Default", "On", "Off"},
+                    new String[] {"false", "true"}),
             new GraphicsSetting("Reflection anti-aliasing", "Off saves GPU time",
                     new String[] {"gta4_reflection_aa"},
                     new String[] {"Default", "Off", "Original"},
