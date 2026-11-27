@@ -25,10 +25,13 @@ python "$APP_DIR/scripts/materialize_symlinks.py"
 #   armv9                 The Cortex-A720/A725 instruction set (ARMv9.2). Faster
 #                         on the Dimensity 8400 and newer, but the APK crashes
 #                         on phones with older cores (e.g. Cortex-A78, A77).
+#   a715                  The Cortex-A715/A510 instruction set (ARMv9.0): the
+#                         Dimensity 8300/9200 class. Runs on those and newer.
 case "${LIBERTY_CPU:-compatible}" in
   armv9) CPU_TARGET="-mcpu=cortex-a720" ;;
+  a715) CPU_TARGET="-mcpu=cortex-a715" ;;
   compatible) CPU_TARGET="-march=armv8.2-a -mtune=cortex-a720" ;;
-  *) echo "unknown LIBERTY_CPU '$LIBERTY_CPU' (use compatible or armv9)"; exit 1 ;;
+  *) echo "unknown LIBERTY_CPU '$LIBERTY_CPU' (use compatible, armv9 or a715)"; exit 1 ;;
 esac
 CPU_FLAGS="$CPU_TARGET -fno-emulated-tls"
 echo "== CPU target: ${LIBERTY_CPU:-compatible} ($CPU_FLAGS)"
