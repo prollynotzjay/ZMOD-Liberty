@@ -317,9 +317,34 @@ public class LibertyActivity extends SDLActivity {
         applyPerformanceTestArguments(arguments);
         mDebugLog = getIntent() != null && getIntent().getBooleanExtra(EXTRA_DEBUG_LOG, false);
         if (mDebugLog) {
+            // Keep any categories args.txt asked for (native-profiler, for one)
+            // and add logging, instead of dropping them: a profile capture and
+            // a debug log can then run together.
+            String keptCategories = "";
+            for (String argument : arguments) {
+                for (String prefix : new String[] {"--diagnostics_categories=",
+                                                   "--diagnostics-categories="}) {
+                    if (argument.startsWith(prefix)) {
+                        keptCategories = argument.substring(prefix.length()).trim();
+                    }
+                }
+            }
             arguments.removeIf(a -> a.startsWith("--diagnostics") || a.startsWith("--log_level"));
-            diagnosticsSet = false;
             arguments.add("--log_level=info");
+            arguments.add("--diagnostics=true");
+            if (keptCategories.equalsIgnoreCase("all")) {
+                arguments.add("--diagnostics_categories=all");
+            } else if (keptCategories.isEmpty()) {
+                arguments.add("--diagnostics_categories=logging");
+            } else {
+                boolean hasLogging = false;
+                for (String category : keptCategories.split(",")) {
+                    if (category.trim().equalsIgnoreCase("logging")) hasLogging = true;
+                }
+                arguments.add("--diagnostics_categories="
+                        + (hasLogging ? keptCategories : "logging," + keptCategories));
+            }
+            diagnosticsSet = true;
             mDebugLogFile = DebugLog.start(dataRoot);
         }
         if (!diagnosticsSet) {

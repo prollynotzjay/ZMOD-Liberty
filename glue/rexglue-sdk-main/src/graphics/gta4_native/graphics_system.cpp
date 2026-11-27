@@ -2979,9 +2979,11 @@ std::atomic<bool> g_decode_dxt1_to_a1r5g5b5{false};
 // is sampleable and the transcoder passed its self-test.
 std::atomic<bool> g_transcode_dxt1_to_astc{false};
 
-// Texture captures per guest format family since the last report (DXT1,
-// DXT2/3, DXT4/5, everything else), with their host payload bytes, so the
-// share of each format is known before more of them get transcoded.
+// Texture images created for guest data per format family since the last
+// report (DXT1, DXT2/3, DXT4/5, everything else), with the GPU memory they
+// occupy, so the share of each format is known before more of them get
+// transcoded. (Counting captures instead counted the same texture over and
+// over and gave meaningless totals.)
 struct TextureFormatStats {
   std::array<std::atomic<uint64_t>, 4> count{};
   std::array<std::atomic<uint64_t>, 4> bytes{};
@@ -5694,16 +5696,6 @@ Gta4NativeGraphicsSystem::CaptureTextureResource(uint32_t handle,
       IsDecodedDxtFormat(GetBaseFormat(resource->info.format))) {
     g_long_frame.texture_captures_decoded.fetch_add(1, std::memory_order_relaxed);
   }
-  if (resource && !resource->gpu_produced) {
-    const xenos::TextureFormat base = GetBaseFormat(resource->info.format);
-    const size_t family = base == xenos::TextureFormat::k_DXT1     ? 0
-                          : base == xenos::TextureFormat::k_DXT2_3 ? 1
-                          : base == xenos::TextureFormat::k_DXT4_5 ? 2
-                                                                   : 3;
-    g_texture_format_stats.count[family].fetch_add(1, std::memory_order_relaxed);
-    g_texture_format_stats.bytes[family].fetch_add(resource->payload.size(),
-                                                   std::memory_order_relaxed);
-  }
   if (cacheable && resource) {
     slot.handle = handle;
     slot.fetch = fetch_words;
@@ -7415,7 +7407,8 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
               if (counts[0] + counts[1] + counts[2] + counts[3]) {
                 REXLOG_WARN(
                     "gta4-texture-formats: dxt1={}/{:.1f}MB dxt3={}/{:.1f}MB dxt5={}/{:.1f}MB "
-                    "other={}/{:.1f}MB (captures/host MB, last ~30 s) dxt1-storage={}",
+                    "other={}/{:.1f}MB (texture images created / GPU MB, last ~30 s) "
+                    "dxt1-storage={}",
                     counts[0], double(bytes[0]) / 1048576.0, counts[1],
                     double(bytes[1]) / 1048576.0, counts[2], double(bytes[2]) / 1048576.0,
                     counts[3], double(bytes[3]) / 1048576.0,
@@ -18876,10 +18869,22 @@ bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInf
                                                           NativeTextureImage& image) {
   const profile::CpuScope profile_scope(profile::CpuOp::kTextureAllocate);
   const uint64_t long_frame_begin = rex::chrono::Clock::QueryHostTickCount();
-  const auto long_frame_record = MakeScopeExit([long_frame_begin] {
+  const auto long_frame_record = MakeScopeExit([long_frame_begin, &image] {
     g_long_frame.texture_allocation_ticks.fetch_add(
         rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
     g_long_frame.texture_allocations.fetch_add(1, std::memory_order_relaxed);
+    // Texture-format report: one entry per texture image actually created
+    // (or recycled) for guest data, with the GPU memory it occupies.
+    if (image.resource.image && image.source && !image.source->gpu_produced) {
+      const xenos::TextureFormat base = GetBaseFormat(image.source->info.format);
+      const size_t family = base == xenos::TextureFormat::k_DXT1     ? 0
+                            : base == xenos::TextureFormat::k_DXT2_3 ? 1
+                            : base == xenos::TextureFormat::k_DXT4_5 ? 2
+                                                                     : 3;
+      g_texture_format_stats.count[family].fetch_add(1, std::memory_order_relaxed);
+      g_texture_format_stats.bytes[family].fetch_add(image.allocation_size,
+                                                     std::memory_order_relaxed);
+    }
   });
 
   auto* vulkan_provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());

@@ -128,8 +128,16 @@ double ResidentMegabytes() {
 }
 
 double BatteryCelsius() {
+  // Some devices (Xiaomi HyperOS) deny apps this file; every attempt then logs
+  // an SELinux "avc: denied" audit (about 440 per 4 minutes). Stop after the
+  // first failure.
+  static std::atomic<bool> unreadable{false};
+  if (unreadable.load(std::memory_order_relaxed)) return -1000.0;
   char buffer[32];
-  if (!ReadFile("/sys/class/power_supply/battery/temp", buffer, sizeof(buffer))) return -1000.0;
+  if (!ReadFile("/sys/class/power_supply/battery/temp", buffer, sizeof(buffer))) {
+    unreadable.store(true, std::memory_order_relaxed);
+    return -1000.0;
+  }
   return std::atoi(buffer) / 10.0;
 }
 
