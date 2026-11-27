@@ -41,6 +41,11 @@
 #include <rex/system/interfaces/graphics.h>
 #include <rex/ui/vulkan/device.h>
 
+// Vulkan Memory Allocator handles (vk_mem_alloc.h declares them the same way);
+// the full header is only needed in graphics_system.cpp.
+typedef struct VmaAllocator_T* VmaAllocator;
+typedef struct VmaAllocation_T* VmaAllocation;
+
 #include "postfx_resource_pool.h"
 #include "dirty_state_delta.h"
 #include "frame_constant_arena.h"
@@ -994,7 +999,12 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
 
   struct NativeImageResource {
     VkImage image = VK_NULL_HANDLE;
+    // Exactly one of memory (a dedicated allocation) and vma_allocation (a
+    // sub-allocation from texture_vma_allocator_) is set for a live image.
+    // memory stays VK_NULL_HANDLE for sub-allocations, so the memory-identity
+    // checks between images never see two textures sharing a VMA block.
     VkDeviceMemory memory = VK_NULL_HANDLE;
+    VmaAllocation vma_allocation = nullptr;
     VkImageView view = VK_NULL_HANDLE;
     VkDeviceSize allocation_size = 0;
     uint32_t memory_type = UINT32_MAX;
@@ -2817,6 +2827,12 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   uint64_t texture_image_evicted_bytes_ = 0;
   uint64_t texture_allocation_retry_count_ = 0;
   uint64_t texture_allocation_failure_count_ = 0;
+  // Sub-allocates CPU-uploaded texture images from large memory blocks instead
+  // of one vkAllocateMemory per image. Internally synchronized: the texture
+  // reclaimer frees images on its own thread. Destroyed after every texture.
+  VmaAllocator texture_vma_allocator_ = nullptr;
+  bool texture_vma_allocator_failed_ = false;
+  uint64_t texture_vma_allocation_count_ = 0;
   std::vector<std::unique_ptr<NativeSurfaceImage>> native_surface_images_;
   std::unordered_map<uint32_t, std::vector<NativeSurfaceImage*>> surface_images_by_handle_;
   struct NativeTextureReadback {

@@ -116,6 +116,7 @@ inline T RexRelaxedLoad(T& target) {
 #include <rex/system/function_dispatcher.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/image_decode.h>
+#include <rex/ui/vulkan/mem_alloc.h>
 #include <rex/ui/vulkan/provider.h>
 #include <rex/ui/vulkan/submission_tracker.h>
 #include <rex/ui/vulkan/util.h>
@@ -558,6 +559,9 @@ REXCVAR_DEFINE_BOOL(gta4_native_reuse_lighting_passes, true, "GTA IV/Graphics/Na
                     "Keep compatible stencil-only light setup draws inside the active lighting pass");
 REXCVAR_DEFINE_BOOL(gta4_native_batch_texture_uploads, true, "GTA IV/Graphics/Native Renderer",
                     "Batch independent texture uploads before publishing the frame's draw bindings");
+REXCVAR_DEFINE_BOOL(gta4_native_texture_suballocation, true, "GTA IV/Graphics/Native Renderer",
+                    "Place CPU-uploaded textures in shared memory blocks (VMA) instead of one "
+                    "driver allocation per texture; cuts texture-streaming hitches");
 REXCVAR_DEFINE_BOOL(gta4_validate_native_hot_caches, false, "GTA IV/Diagnostics",
                     "Cross-check incremental resource protection and constant uploads against original inputs");
 REXCVAR_DEFINE_BOOL(gta4_profile_native_detailed_gpu, true, "GTA IV/Diagnostics",
@@ -18333,7 +18337,8 @@ void Gta4NativeGraphicsSystem::DestroyNativeTextureImage(NativeTextureImage& ima
   const auto& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
   if (image_allocation_pool_enabled_ && image.memory_accounted && image.allocation_pool_compatible &&
-      image.resource.image && image.resource.memory && image.source &&
+      image.resource.image && (image.resource.memory || image.resource.vma_allocation) &&
+      image.source &&
       CanDiscardNativeTextureImageContents(image.source->gpu_produced, !image.source->payload.empty()) &&
       texture_allocation_pool_.CanRetain(image.allocation_size, image.last_used_submission,
                                          completed_command_buffer_submission_)) {
@@ -18380,8 +18385,21 @@ void Gta4NativeGraphicsSystem::DestroyNativeTextureImage(NativeTextureImage& ima
     TraceTvImageLifecycle("image-destroy", image, "vkDestroyImage");
     TraceNativeFlightMutation("destroy", NativeFlightResourceKind::kTextureImage,
                               NativeVulkanHandleIdentity(image.resource.image));
-    profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return dfn.vkDestroyImage(device, image.resource.image, nullptr); });
+    if (image.resource.vma_allocation) {
+      // Destroys the image and returns its range to the shared block.
+      profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] {
+        return vmaDestroyImage(texture_vma_allocator_, image.resource.image,
+                               image.resource.vma_allocation);
+      });
+      image.resource.vma_allocation = nullptr;
+    } else {
+      profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return dfn.vkDestroyImage(device, image.resource.image, nullptr); });
+    }
     image.resource.image = VK_NULL_HANDLE;
+  }
+  if (image.resource.vma_allocation) {
+    vmaFreeMemory(texture_vma_allocator_, image.resource.vma_allocation);
+    image.resource.vma_allocation = nullptr;
   }
   if (image.resource.memory) {
     profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return dfn.vkFreeMemory(device, image.resource.memory, nullptr); });
@@ -18433,7 +18451,8 @@ bool Gta4NativeGraphicsSystem::ReleaseRetiredTextureImages(bool drain_all) {
       // bounded at its producer; explicit guest releases must keep up with all
       // superseded generations or the supposedly retired queue grows forever.
       DestroyNativeTextureImage(*image);
-      if (image->resource.image || image->resource.memory || image->resource.view ||
+      if (image->resource.image || image->resource.memory || image->resource.vma_allocation ||
+          image->resource.view ||
           image->packed_stencil_view || !image->mip_views.empty()) {
         REXLOG_ERROR("gta4-native-memory: retirement still owns Vulkan objects; retaining it");
         return false;
@@ -18458,6 +18477,13 @@ void Gta4NativeGraphicsSystem::TrimTextureAllocationPool(bool all) {
         for (auto view : allocation.mip_views) destroy_view(view);
         destroy_view(allocation.packed_stencil_view);
         destroy_view(allocation.resource.view);
+        if (allocation.resource.vma_allocation) {
+          profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] {
+            return vmaDestroyImage(texture_vma_allocator_, allocation.resource.image,
+                                   allocation.resource.vma_allocation);
+          });
+          return;
+        }
         profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return device->functions().vkDestroyImage(device->device(),allocation.resource.image,nullptr); });
         profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return device->functions().vkFreeMemory(device->device(),allocation.resource.memory,nullptr); });
       });
@@ -18473,11 +18499,23 @@ bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInf
   if (!vulkan_device) {
     return false;
   }
+  if (!texture_vma_allocator_ && !texture_vma_allocator_failed_) {
+    // Not externally synchronized: the reclaimer below frees sub-allocated
+    // images on its own thread while this worker allocates.
+    texture_vma_allocator_ = ui::vulkan::CreateVmaAllocator(vulkan_device, false);
+    if (!texture_vma_allocator_) {
+      texture_vma_allocator_failed_ = true;
+      REXLOG_WARN("gta4-native-texture-vma: allocator unavailable; using one allocation per texture");
+    }
+  }
   if (!texture_reclaimer_) {
     // Only detached, GPU-complete handles reach this worker. It is joined
     // before any device teardown, and its retained bytes remain budgeted.
+    // The allocator outlives the reclaimer: both are torn down in
+    // DestroyNativeRendererObjects, the reclaimer first.
     texture_reclaimer_ = std::make_unique<NativeResourceReclaimer<ReusableNativeImage>>(
-        67108864, 256, [vulkan_device](ReusableNativeImage& allocation) {
+        67108864, 256, [vulkan_device, vma_allocator = texture_vma_allocator_](
+                           ReusableNativeImage& allocation) {
           const auto destroy = [&] {
             const auto& functions = vulkan_device->functions();
             const VkDevice device = vulkan_device->device();
@@ -18486,6 +18524,11 @@ bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInf
             if (allocation.packed_stencil_view)
               functions.vkDestroyImageView(device, allocation.packed_stencil_view, nullptr);
             if (allocation.resource.view) functions.vkDestroyImageView(device, allocation.resource.view, nullptr);
+            if (allocation.resource.vma_allocation) {
+              vmaDestroyImage(vma_allocator, allocation.resource.image,
+                              allocation.resource.vma_allocation);
+              return;
+            }
             if (allocation.resource.image) functions.vkDestroyImage(device, allocation.resource.image, nullptr);
             if (allocation.resource.memory) functions.vkFreeMemory(device, allocation.resource.memory, nullptr);
           };
@@ -18521,6 +18564,58 @@ bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInf
     image.allocation_size=reused->allocation.bytes;
     ++texture_allocation_reuses_;
     return true;
+  }
+  // Streamed, CPU-uploaded color textures: carve the image out of a shared
+  // block. A dedicated vkAllocateMemory per texture costs ~0.4 ms on Mali
+  // (kernel call plus page clearing) and runs on the recording thread, so new
+  // textures caused frame hitches. Resolve targets, reflections, depth and
+  // packed-depth aliases keep dedicated memory: aliasing checks compare
+  // resource.memory between images, and those images are long-lived anyway.
+  // On failure this falls through to the dedicated path and its eviction retry.
+  const bool suballocate = texture_vma_allocator_ &&
+                           REXCVAR_GET(gta4_native_texture_suballocation) &&
+                           image.allocation_pool_compatible && image.source &&
+                           !image.source->gpu_produced && !image.source->packed_depth_source &&
+                           !image.is_reflection && image.aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+  if (suballocate) {
+    VmaAllocationCreateInfo allocation_info{};
+    allocation_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    VmaAllocationInfo allocation_result{};
+    VkImage vma_image = VK_NULL_HANDLE;
+    VmaAllocation vma_allocation = nullptr;
+    if (vmaCreateImage(texture_vma_allocator_, &image_info, &allocation_info, &vma_image,
+                       &vma_allocation, &allocation_result) == VK_SUCCESS) {
+      image.resource.image = vma_image;
+      image.resource.memory = VK_NULL_HANDLE;
+      image.resource.vma_allocation = vma_allocation;
+      image.memory_type = allocation_result.memoryType;
+      image.allocation_size = allocation_result.size;
+      VkPhysicalDeviceMemoryProperties memory_properties{};
+      vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceMemoryProperties(
+          vulkan_device->physical_device(), &memory_properties);
+      image.memory_heap = image.memory_type < memory_properties.memoryTypeCount
+                              ? memory_properties.memoryTypes[image.memory_type].heapIndex
+                              : UINT32_MAX;
+      // Blocks close to allocations means VMA fell back to dedicated memory
+      // (driver prefers it), so the change would not help on this device.
+      if ((++texture_vma_allocation_count_ % 512) == 1) {
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
+        vmaGetHeapBudgets(texture_vma_allocator_, budgets);
+        uint64_t blocks = 0, allocations = 0, block_bytes = 0, allocation_bytes = 0;
+        for (uint32_t heap = 0; heap < memory_properties.memoryHeapCount; ++heap) {
+          blocks += budgets[heap].statistics.blockCount;
+          allocations += budgets[heap].statistics.allocationCount;
+          block_bytes += budgets[heap].statistics.blockBytes;
+          allocation_bytes += budgets[heap].statistics.allocationBytes;
+        }
+        REXLOG_INFO(
+            "gta4-native-texture-vma: created={} live-allocations={} blocks={} "
+            "block-mb={:.1f} used-mb={:.1f}",
+            texture_vma_allocation_count_, allocations, blocks, double(block_bytes) / 1048576.0,
+            double(allocation_bytes) / 1048576.0);
+      }
+      return true;
+    }
   }
   for (uint32_t attempt = 0;; ++attempt) {
     if (ui::vulkan::util::CreateDedicatedAllocationImage(
@@ -38512,6 +38607,13 @@ void Gta4NativeGraphicsSystem::DestroyNativeRendererObjects() {
   native_descriptor_capacity_ = 0;
   native_sampler_descriptor_capacity_ = 0;
   null_images_initialized_ = false;
+  // Last: the reclaimer is joined and the allocation pool trimmed above, and
+  // every live and retired texture image has been destroyed.
+  if (texture_vma_allocator_) {
+    vmaDestroyAllocator(texture_vma_allocator_);
+    texture_vma_allocator_ = nullptr;
+  }
+  texture_vma_allocator_failed_ = false;
   FinalizeNativeMemoryProfile(diagnostic_submitted_frame_);
 }
 
