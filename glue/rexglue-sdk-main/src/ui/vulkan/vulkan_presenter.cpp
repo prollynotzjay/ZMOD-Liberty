@@ -1759,18 +1759,19 @@ void VulkanPresenter::PollPresentationTiming() {
     // Refresh-locked cadence (frame_pacer.h SetDisplayRefresh). Ignore the
     // driver's nanosecond jitter: only a change of more than 50 us (or on/off)
     // re-aligns the pacer, which otherwise would happen every second.
-    const uint64_t refresh =
+    const uint64_t pacer_refresh =
         REXCVAR_GET(present_lock_to_refresh) && display_refresh_ns_ >= 2'000'000 &&
                 display_refresh_ns_ <= 50'000'000
             ? display_refresh_ns_
             : 0;
     const uint64_t previous_refresh = frame_pacer().display_refresh();
     const uint64_t refresh_change =
-        refresh > previous_refresh ? refresh - previous_refresh : previous_refresh - refresh;
-    if (!refresh != !previous_refresh || refresh_change > 50'000) {
-      frame_pacer().SetDisplayRefresh(refresh);
+        pacer_refresh > previous_refresh ? pacer_refresh - previous_refresh
+                                         : previous_refresh - pacer_refresh;
+    if (!pacer_refresh != !previous_refresh || refresh_change > 50'000) {
+      frame_pacer().SetDisplayRefresh(pacer_refresh);
       REXLOG_INFO("FramePacer refresh-locked cadence: refresh={:.3f} ms period={:.3f} ms",
-                  double(refresh) / 1e6, double(frame_pacer().period()) / 1e6);
+                  double(pacer_refresh) / 1e6, double(frame_pacer().period()) / 1e6);
     }
   }
   // Bounded, nonblocking query on the same owner that exclusively uses the
