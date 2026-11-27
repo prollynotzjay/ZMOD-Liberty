@@ -11,6 +11,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -97,6 +98,7 @@ class BusyThreads {
   std::vector<pid_t> Sample(pid_t exclude) {
     std::unordered_map<pid_t, uint64_t> ticks;
     std::vector<std::pair<uint64_t, pid_t>> busy;
+    audio_threads_.clear();
     if (DIR* tasks = opendir("/proc/self/task")) {
       while (const dirent* entry = readdir(tasks)) {
         if (!std::isdigit(static_cast<unsigned char>(entry->d_name[0]))) continue;
@@ -106,6 +108,20 @@ class BusyThreads {
         std::string stat((std::istreambuf_iterator<char>(stat_file)), {});
         const size_t name_end = stat.rfind(')');
         if (name_end == std::string::npos) continue;
+        // The thread name sits between the first "(" and the last ")".
+        // The guest audio producers ("Audio Worker (F8000028)" runs the game's
+        // mixer, "XMA Decoder (F8000024)" decompresses its audio) use little
+        // CPU, so they never rank among the busiest threads. Unboosted they can
+        // be left on slow cores or clocks while the game crowds the CPU, the
+        // 32-block output queue drains, and silence is played (crackle) even
+        // at a steady 30 FPS. They are always added to the session.
+        if (const size_t name_begin = stat.find('('); name_begin != std::string::npos &&
+                                                       name_begin < name_end) {
+          const std::string_view name(stat.data() + name_begin + 1, name_end - name_begin - 1);
+          if (name.rfind("Audio Worker", 0) == 0 || name.rfind("XMA Decoder", 0) == 0) {
+            audio_threads_.push_back(tid);
+          }
+        }
         // Fields after the name start at 3 (state); utime is 14, stime 15.
         std::istringstream fields(stat.substr(name_end + 2));
         std::string field;
@@ -133,7 +149,11 @@ class BusyThreads {
     return result;
   }
 
+  // The audio producer threads seen by the last Sample().
+  const std::vector<pid_t>& audio_threads() const { return audio_threads_; }
+
  private:
+  std::vector<pid_t> audio_threads_;
   std::unordered_map<pid_t, uint64_t> last_ticks_;
 };
 
@@ -207,11 +227,25 @@ void StartPerformanceHint() {
         // Keep every thread that was busy before and is still alive, so a
         // briefly idle main thread is not dropped; add the new busy ones.
         if (!hot.empty()) {
-          std::vector<pid_t> merged = hot;
+          const std::vector<pid_t>& audio = busy.audio_threads();
+          const auto is_audio = [&audio](pid_t tid) {
+            return std::find(audio.begin(), audio.end(), tid) != audio.end();
+          };
+          // The busiest threads (at most kMaxHintThreads, audio not counted).
+          std::vector<pid_t> merged;
+          for (pid_t tid : hot) {
+            if (!is_audio(tid)) merged.push_back(tid);
+          }
           for (pid_t tid : threads) {
             if (merged.size() >= kMaxHintThreads) break;
-            if (std::find(merged.begin(), merged.end(), tid) == merged.end() &&
+            if (!is_audio(tid) && std::find(merged.begin(), merged.end(), tid) == merged.end() &&
                 access(("/proc/self/task/" + std::to_string(tid)).c_str(), F_OK) == 0) {
+              merged.push_back(tid);
+            }
+          }
+          // Plus the audio producers, always.
+          for (pid_t tid : audio) {
+            if (std::find(merged.begin(), merged.end(), tid) == merged.end()) {
               merged.push_back(tid);
             }
           }
