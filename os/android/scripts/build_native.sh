@@ -137,6 +137,18 @@ for so in "$BUILD_DIR"/glue/gta4-recomp/libmain.so \
   fi
 done
 cp "$NDK_SYSROOT_LIB/libc++_shared.so" "$JNILIBS/"
+# A stripped APK still profiles with simpleperf, but shows bare addresses.
+# Address-sorted symbol lists of the unstripped libraries (stripping does not
+# move code) map those addresses back to function names: out/symbols, uploaded
+# by the GitHub workflow next to the APK.
+if [ "${STRIP:-0}" = "1" ]; then
+  SYMBOLS_DIR="$REPO/out/symbols"
+  rm -rf "$SYMBOLS_DIR" && mkdir -p "$SYMBOLS_DIR"
+  for so in "$BUILD_DIR"/glue/gta4-recomp/libmain.so "$REX_OUT_DIR"/librexruntime.so             "$REX_OUT_DIR"/librexgpu-*.so; do
+    [ -f "$so" ] || continue
+    "$NDK_BIN/llvm-nm" --defined-only --numeric-sort --demangle "$so"       > "$SYMBOLS_DIR/$(basename "$so").syms" || echo "!! symbol list failed for $so"
+  done
+fi
 
 echo "== checks"
 # A hook added after the hooked list was taken must not be bypassed.

@@ -158,3 +158,12 @@ jobs:
           path: ${{ env.APK_NAME }}
           if-no-files-found: error
           retention-days: 30
+
+      # Function names for simpleperf profiles of this (stripped) APK.
+      - name: Upload the symbol lists
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-${{ env.APK_NAME }}
+          path: out/symbols
+          if-no-files-found: ignore
+          retention-days: 14
