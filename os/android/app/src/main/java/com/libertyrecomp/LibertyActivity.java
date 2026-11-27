@@ -359,6 +359,10 @@ public class LibertyActivity extends SDLActivity {
                         + (hasLogging ? keptCategories : "logging," + keptCategories));
             }
             diagnosticsSet = true;
+            // The long-frame report (and the timing it needs) is off in normal
+            // play; a debug log is for diagnosing, so it is always on here.
+            arguments.removeIf(a -> a.startsWith("--gta4_long_frame_report_ms="));
+            arguments.add("--gta4_long_frame_report_ms=70");
             mDebugLogFile = DebugLog.start(dataRoot);
         }
         if (!diagnosticsSet) {

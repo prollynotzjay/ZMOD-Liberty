@@ -638,6 +638,12 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_frame_limit"},
                     new String[] {"Default", "30 FPS", "40 FPS", "60 FPS", "Unlocked"},
                     new String[] {"30", "40", "60", "0"}),
+            new GraphicsSetting("Performance report",
+                    "Logs what slowed down long frames, at a small CPU cost. Play (Debug Log) "
+                            + "always turns it on",
+                    new String[] {"gta4_long_frame_report_ms"},
+                    new String[] {"Default", "Off", "On"},
+                    new String[] {"0", "70"}),
             new GraphicsSetting("Texture streaming",
                     "Smooth spreads new textures over a few frames when entering an area: no "
                             + "freeze, but objects appear a moment later",

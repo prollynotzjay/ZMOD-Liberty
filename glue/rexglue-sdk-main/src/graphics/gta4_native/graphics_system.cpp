@@ -577,9 +577,10 @@ REXCVAR_DEFINE_BOOL(gta4_native_reuse_lighting_passes, true, "GTA IV/Graphics/Na
                     "Keep compatible stencil-only light setup draws inside the active lighting pass");
 REXCVAR_DEFINE_BOOL(gta4_native_batch_texture_uploads, true, "GTA IV/Graphics/Native Renderer",
                     "Batch independent texture uploads before publishing the frame's draw bindings");
-REXCVAR_DEFINE_UINT32(gta4_long_frame_report_ms, 70, "GTA IV/Diagnostics",
+REXCVAR_DEFINE_UINT32(gta4_long_frame_report_ms, 0, "GTA IV/Diagnostics",
                       "Log what each thread did during any title frame longer than this many "
-                      "milliseconds (pipelines, textures, render-thread wait); 0 turns it off")
+                      "milliseconds (pipelines, textures, render-thread wait); 0 turns it off, "
+                      "including the timing it needs (Play (Debug Log) sets 70)")
     .range(0, 10000);
 REXCVAR_DEFINE_BOOL(gta4_native_dxt1_astc, true, "GTA IV/Graphics/Native Renderer",
                     "On GPUs without BC textures (Mali): store DXT1 textures as ASTC 4x4 "
@@ -808,16 +809,23 @@ namespace transition = rex::diagnostics::gta4_transition;
 // The diagnostics policy is configured once at startup and never changes, but
 // asking it is a call into the runtime library; the recorder asks dozens of
 // times per draw. Cached once the policy is configured.
-bool CachedDiagnosticsEnabled(rex::diagnostics::Category category) noexcept {
-  static std::atomic<uint32_t> cached_mask{0};  // bit 31: cached
-  uint32_t mask = cached_mask.load(std::memory_order_relaxed);
-  if (!(mask & 0x80000000u)) [[unlikely]] {
-    if (!rex::diagnostics::IsConfigured()) return rex::diagnostics::IsEnabled(category);
-    mask = 0x80000000u;
-    for (uint32_t i = 0; i < uint32_t(rex::diagnostics::Category::kCount) && i < 31; ++i)
-      if (rex::diagnostics::IsEnabled(rex::diagnostics::Category(i))) mask |= 1u << i;
-    cached_mask.store(mask, std::memory_order_relaxed);
-  }
+// The fast path is inlined at every call site (a simpleperf profile showed the
+// out-of-line call itself at ~1% of the title and recorder threads); filling
+// the mask stays out of line.
+std::atomic<uint32_t> g_cached_diagnostics_mask{0};  // bit 31: cached
+[[gnu::noinline]] bool CachedDiagnosticsEnabledSlow(
+    rex::diagnostics::Category category) noexcept {
+  if (!rex::diagnostics::IsConfigured()) return rex::diagnostics::IsEnabled(category);
+  uint32_t mask = 0x80000000u;
+  for (uint32_t i = 0; i < uint32_t(rex::diagnostics::Category::kCount) && i < 31; ++i)
+    if (rex::diagnostics::IsEnabled(rex::diagnostics::Category(i))) mask |= 1u << i;
+  g_cached_diagnostics_mask.store(mask, std::memory_order_relaxed);
+  return (mask >> uint32_t(category)) & 1u;
+}
+[[gnu::always_inline]] inline bool CachedDiagnosticsEnabled(
+    rex::diagnostics::Category category) noexcept {
+  const uint32_t mask = g_cached_diagnostics_mask.load(std::memory_order_relaxed);
+  if (!(mask & 0x80000000u)) [[unlikely]] return CachedDiagnosticsEnabledSlow(category);
   return (mask >> uint32_t(category)) & 1u;
 }
 namespace gpu_flight = rex::diagnostics::gpu_flight;
@@ -3060,9 +3068,13 @@ TextureFormatStats g_texture_format_stats;
 // Long-frame report (gta4_long_frame_report_ms): work done on each thread since
 // the previous presented title frame, in host ticks. Writers add with relaxed
 // atomics; the render worker exchanges them to zero at every present, so one
-// report covers exactly one title-frame interval. Always on: the cost is a
-// clock read around rare operations (uncached texture captures, texture image
-// allocations, pipeline misses) and one per recorded frame.
+// report covers exactly one title-frame interval. The cost is a clock read
+// around uncached texture captures, conversions, texture image allocations and
+// shader registrations (g_long_frame_timing: only while the report is on) and
+// one per recorded frame.
+// Whether the per-operation timing above runs: follows gta4_long_frame_report_ms
+// (set by the render worker at every present).
+std::atomic<bool> g_long_frame_timing{false};
 struct LongFrameCounters {
   std::atomic<uint64_t> recorder_ticks{0};
   std::atomic<uint64_t> recorder_frames{0};
@@ -5758,11 +5770,15 @@ Gta4NativeGraphicsSystem::CaptureTextureResource(uint32_t handle,
     slot.handle = 0;
   }
   bool cacheable = false;
-  const uint64_t long_frame_capture_begin = rex::chrono::Clock::QueryHostTickCount();
+  const bool long_frame_timing = g_long_frame_timing.load(std::memory_order_relaxed);
+  const uint64_t long_frame_capture_begin =
+      long_frame_timing ? rex::chrono::Clock::QueryHostTickCount() : 0;
   auto resource = CaptureTextureResourceUncached(handle, fetch, stage, cacheable);
-  g_long_frame.texture_capture_ticks.fetch_add(
-      rex::chrono::Clock::QueryHostTickCount() - long_frame_capture_begin,
-      std::memory_order_relaxed);
+  if (long_frame_timing) {
+    g_long_frame.texture_capture_ticks.fetch_add(
+        rex::chrono::Clock::QueryHostTickCount() - long_frame_capture_begin,
+        std::memory_order_relaxed);
+  }
   g_long_frame.texture_captures.fetch_add(1, std::memory_order_relaxed);
   if (resource && !resource->gpu_produced &&
       IsDecodedDxtFormat(GetBaseFormat(resource->info.format))) {
@@ -6433,9 +6449,12 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
       const uint64_t parallel_min_blocks = convert_kind == 0 ? 512 : convert_kind == 1 ? 1024 : 4096;
       const uint32_t parallel_min_rows = convert_kind == 2 ? 8 : 4;
       const uint32_t convert_size = convert_blocks < 1024 ? 0 : convert_blocks < 4096 ? 1 : 2;
-      const uint64_t long_frame_convert_begin = rex::chrono::Clock::QueryHostTickCount();
+      const bool long_frame_timing = g_long_frame_timing.load(std::memory_order_relaxed);
+      const uint64_t long_frame_convert_begin =
+          long_frame_timing ? rex::chrono::Clock::QueryHostTickCount() : 0;
       const auto long_frame_convert_record =
-          MakeScopeExit([long_frame_convert_begin, convert_kind, convert_size] {
+          MakeScopeExit([long_frame_timing, long_frame_convert_begin, convert_kind, convert_size] {
+            if (!long_frame_timing) return;
             const uint64_t ticks =
                 rex::chrono::Clock::QueryHostTickCount() - long_frame_convert_begin;
             g_long_frame.texture_convert_ticks.fetch_add(ticks, std::memory_order_relaxed);
@@ -7443,6 +7462,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
             }
 #endif
             const uint32_t threshold_ms = REXCVAR_GET(gta4_long_frame_report_ms);
+            g_long_frame_timing.store(threshold_ms != 0, std::memory_order_relaxed);
             if (threshold_ms && last_present_tick) {
               const double ms_per_tick =
                   1000.0 / double(rex::chrono::Clock::QueryHostTickFrequency());
@@ -8946,10 +8966,14 @@ VkFormat Gta4NativeGraphicsSystem::GetDefaultVertexFormat(NativeVertexNumericTyp
 }
 
 void Gta4NativeGraphicsSystem::RegisterShader(const RegisterShaderCommand& command) {
-  const uint64_t long_frame_begin = rex::chrono::Clock::QueryHostTickCount();
-  const auto long_frame_record = MakeScopeExit([long_frame_begin] {
-    g_long_frame.shader_registration_ticks.fetch_add(
-        rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
+  const bool long_frame_timing = g_long_frame_timing.load(std::memory_order_relaxed);
+  const uint64_t long_frame_begin =
+      long_frame_timing ? rex::chrono::Clock::QueryHostTickCount() : 0;
+  const auto long_frame_record = MakeScopeExit([long_frame_timing, long_frame_begin] {
+    if (long_frame_timing) {
+      g_long_frame.shader_registration_ticks.fetch_add(
+          rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
+    }
     g_long_frame.shader_registrations.fetch_add(1, std::memory_order_relaxed);
   });
   static_assert(uint32_t(ShaderStage::kPixel) == kShaderOverrideStagePixel);
@@ -19067,10 +19091,14 @@ void Gta4NativeGraphicsSystem::TrimTextureAllocationPool(bool all) {
 bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInfo& image_info,
                                                           NativeTextureImage& image) {
   const profile::CpuScope profile_scope(profile::CpuOp::kTextureAllocate);
-  const uint64_t long_frame_begin = rex::chrono::Clock::QueryHostTickCount();
-  const auto long_frame_record = MakeScopeExit([long_frame_begin, &image] {
-    g_long_frame.texture_allocation_ticks.fetch_add(
-        rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
+  const bool long_frame_timing = g_long_frame_timing.load(std::memory_order_relaxed);
+  const uint64_t long_frame_begin =
+      long_frame_timing ? rex::chrono::Clock::QueryHostTickCount() : 0;
+  const auto long_frame_record = MakeScopeExit([long_frame_timing, long_frame_begin, &image] {
+    if (long_frame_timing) {
+      g_long_frame.texture_allocation_ticks.fetch_add(
+          rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
+    }
     g_long_frame.texture_allocations.fetch_add(1, std::memory_order_relaxed);
     // Texture-format report: one entry per texture image actually created
     // (or recycled) for guest data, with the GPU memory it occupies.
