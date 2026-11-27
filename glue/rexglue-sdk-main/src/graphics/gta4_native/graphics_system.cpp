@@ -6,6 +6,10 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <pthread.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+#include <cstdio>
 #endif
 #include "native_pipeline_stats.h"
 #include "native_gpu_counters.h"
@@ -2980,8 +2984,82 @@ struct LongFrameCounters {
   std::atomic<uint64_t> texture_allocation_ticks{0};
   std::atomic<uint64_t> texture_captures{0};
   std::atomic<uint64_t> texture_capture_ticks{0};
+  // Of those captures: the ones decoded on the CPU (DXT on Mali), and the time
+  // of the detile/convert/decode loop alone (the rest is lookup and setup).
+  std::atomic<uint64_t> texture_captures_decoded{0};
+  std::atomic<uint64_t> texture_convert_ticks{0};
+  // Recorder (PublishFrame -> ClearGuestOutput callback) phases. The time not
+  // in any phase is the presenter's own work around the callback (image
+  // acquire / present).
+  std::atomic<uint64_t> rt_setup_ticks{0};
+  std::atomic<uint64_t> rt_completion_ticks{0};  // includes rt_gpu_wait_ticks
+  std::atomic<uint64_t> rt_gpu_wait_ticks{0};    // fence waits for earlier frames
+  std::atomic<uint64_t> rt_texture_ticks{0};
+  std::atomic<uint64_t> rt_record_ticks{0};
+  std::atomic<uint64_t> rt_finish_ticks{0};      // end, acquire, submit
+  // Title thread blocked because the render queue was full.
+  std::atomic<uint64_t> title_queue_waits{0};
+  std::atomic<uint64_t> title_queue_wait_ticks{0};
+  // Guest shader registration (translation to SPIR-V) on the render worker.
+  std::atomic<uint64_t> shader_registrations{0};
+  std::atomic<uint64_t> shader_registration_ticks{0};
+  // Thread ids for per-thread CPU time (0 = not seen yet).
+  std::atomic<int32_t> title_tid{0};
+  std::atomic<int32_t> render_tid{0};
 };
 LongFrameCounters g_long_frame;
+
+// Guest file reads since the previous call (src/kernel/xboxkrnl/xboxkrnl_io.cpp,
+// exported from rexruntime): count, bytes, total service time and the slowest
+// single read, in nanoseconds.
+extern "C" void rex_io_take_read_totals(uint64_t* reads, uint64_t* bytes, uint64_t* service_ns,
+                                        uint64_t* slowest_ns);
+
+#if defined(__ANDROID__)
+// On-CPU time of another thread of this process (Linux per-thread
+// CPUCLOCK_SCHED clock id), in nanoseconds; 0 if unavailable.
+uint64_t LongFrameThreadCpuNs(int32_t tid) {
+  if (tid <= 0) return 0;
+  const clockid_t clock = clockid_t((~unsigned(tid) << 3) | 6u);
+  timespec time{};
+  if (clock_gettime(clock, &time) != 0) return 0;
+  return uint64_t(time.tv_sec) * 1000000000ull + uint64_t(time.tv_nsec);
+}
+
+// First integer in a small sysfs/procfs file, or -1.
+long long LongFrameReadNumber(const char* path) {
+  long long value = -1;
+  if (FILE* file = std::fopen(path, "r")) {
+    if (std::fscanf(file, "%lld", &value) != 1) value = -1;
+    std::fclose(file);
+  }
+  return value;
+}
+
+// CPU a thread last ran on (/proc/self/task/<tid>/stat field 39), or -1.
+int LongFrameLastCpu(int32_t tid) {
+  if (tid <= 0) return -1;
+  char path[64];
+  std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", int(tid));
+  FILE* file = std::fopen(path, "r");
+  if (!file) return -1;
+  char buffer[1024];
+  const size_t size = std::fread(buffer, 1, sizeof(buffer) - 1, file);
+  std::fclose(file);
+  buffer[size] = '\0';
+  // Fields after the ")" that ends the thread name start at field 3.
+  const char* p = std::strrchr(buffer, ')');
+  if (!p) return -1;
+  int field = 2;
+  for (++p; *p; ++p) {
+    if (*p == ' ') {
+      ++field;
+      if (field == 39) return std::atoi(p + 1);
+    }
+  }
+  return -1;
+}
+#endif
 
 bool IsDecodedDxtFormat(xenos::TextureFormat base_format) {
   return g_decode_dxt_textures.load(std::memory_order_relaxed) &&
@@ -4102,10 +4180,19 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     std::unique_lock lock = LockWithSpin(render_mutex_);
     const uint64_t queue_lock_end = profile_transport ? profile::CpuTick() : 0;
     producer_waiting_ = render_queue_.size() >= kMaximumQueuedCommands || queued_title_presents_ >= MaxQueuedTitlePresents();
+    const bool long_frame_blocked = producer_waiting_;
+    const uint64_t long_frame_wait_begin =
+        long_frame_blocked ? rex::chrono::Clock::QueryHostTickCount() : 0;
     render_condition_.wait(lock, [this]() {
       return !render_worker_running_ ||
              (render_queue_.size() < kMaximumQueuedCommands && queued_title_presents_ < MaxQueuedTitlePresents());
     });
+    if (long_frame_blocked) {
+      g_long_frame.title_queue_wait_ticks.fetch_add(
+          rex::chrono::Clock::QueryHostTickCount() - long_frame_wait_begin,
+          std::memory_order_relaxed);
+      g_long_frame.title_queue_waits.fetch_add(1, std::memory_order_relaxed);
+    }
     const uint64_t backpressure_end = profile_transport ? profile::CpuTick() : 0;
     producer_waiting_ = false;
     if (!render_worker_running_) {
@@ -4151,6 +4238,13 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     }
   }
   if (wake_worker) render_condition_.notify_one();
+#if defined(__ANDROID__)
+  if (title_header.type == CommandType::kPresent) {
+    // The thread that presents is the title render thread (long-frame report).
+    static thread_local const int32_t long_frame_tid = int32_t(gettid());
+    g_long_frame.title_tid.store(long_frame_tid, std::memory_order_relaxed);
+  }
+#endif
   if (title_header.type == CommandType::kPresent &&
       REXCVAR_GET(gta4_native_frame_complete_signal) == 2 &&
       title_command_size >= sizeof(PresentCommand)) {
@@ -4314,10 +4408,19 @@ bool Gta4NativeGraphicsSystem::ExecuteTitleCommand(uint32_t title_id, uint32_t a
   {
     std::unique_lock lock = LockWithSpin(render_mutex_);
     producer_waiting_ = render_queue_.size() >= kMaximumQueuedCommands || queued_title_presents_ >= MaxQueuedTitlePresents();
+    const bool long_frame_blocked = producer_waiting_;
+    const uint64_t long_frame_wait_begin =
+        long_frame_blocked ? rex::chrono::Clock::QueryHostTickCount() : 0;
     render_condition_.wait(lock, [this]() {
       return !render_worker_running_ ||
              (render_queue_.size() < kMaximumQueuedCommands && queued_title_presents_ < MaxQueuedTitlePresents());
     });
+    if (long_frame_blocked) {
+      g_long_frame.title_queue_wait_ticks.fetch_add(
+          rex::chrono::Clock::QueryHostTickCount() - long_frame_wait_begin,
+          std::memory_order_relaxed);
+      g_long_frame.title_queue_waits.fetch_add(1, std::memory_order_relaxed);
+    }
     producer_waiting_ = false;
     if (!render_worker_running_) {
       return false;
@@ -5549,6 +5652,10 @@ Gta4NativeGraphicsSystem::CaptureTextureResource(uint32_t handle,
       rex::chrono::Clock::QueryHostTickCount() - long_frame_capture_begin,
       std::memory_order_relaxed);
   g_long_frame.texture_captures.fetch_add(1, std::memory_order_relaxed);
+  if (resource && !resource->gpu_produced &&
+      IsDecodedDxtFormat(GetBaseFormat(resource->info.format))) {
+    g_long_frame.texture_captures_decoded.fetch_add(1, std::memory_order_relaxed);
+  }
   if (cacheable && resource) {
     slot.handle = handle;
     slot.fetch = fetch_words;
@@ -6159,6 +6266,12 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
       // are split into row strips across the decode pool's worker threads; the
       // title thread works too and continues when every strip is done.
       NativeBcDecodePool& convert_pool = NativeBcDecodePool::Get();
+      const uint64_t long_frame_convert_begin = rex::chrono::Clock::QueryHostTickCount();
+      const auto long_frame_convert_record = MakeScopeExit([long_frame_convert_begin] {
+        g_long_frame.texture_convert_ticks.fetch_add(
+            rex::chrono::Clock::QueryHostTickCount() - long_frame_convert_begin,
+            std::memory_order_relaxed);
+      });
       const uint64_t convert_blocks = uint64_t(copy_block_width) * copy_block_height * mip_depth;
       if (convert_blocks >= 4096 && copy_block_height >= 8 && convert_pool.worker_count() > 0) {
         const uint32_t strips =
@@ -7103,6 +7216,54 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
             const uint64_t texture_allocation_ticks = take(g_long_frame.texture_allocation_ticks);
             const uint64_t texture_captures = take(g_long_frame.texture_captures);
             const uint64_t texture_capture_ticks = take(g_long_frame.texture_capture_ticks);
+            const uint64_t texture_captures_decoded = take(g_long_frame.texture_captures_decoded);
+            const uint64_t texture_convert_ticks = take(g_long_frame.texture_convert_ticks);
+            const uint64_t rt_setup_ticks = take(g_long_frame.rt_setup_ticks);
+            const uint64_t rt_completion_ticks = take(g_long_frame.rt_completion_ticks);
+            const uint64_t rt_gpu_wait_ticks = take(g_long_frame.rt_gpu_wait_ticks);
+            const uint64_t rt_texture_ticks = take(g_long_frame.rt_texture_ticks);
+            const uint64_t rt_record_ticks = take(g_long_frame.rt_record_ticks);
+            const uint64_t rt_finish_ticks = take(g_long_frame.rt_finish_ticks);
+            const uint64_t title_queue_waits = take(g_long_frame.title_queue_waits);
+            const uint64_t title_queue_wait_ticks = take(g_long_frame.title_queue_wait_ticks);
+            const uint64_t shader_registrations = take(g_long_frame.shader_registrations);
+            const uint64_t shader_registration_ticks = take(g_long_frame.shader_registration_ticks);
+            uint64_t io_reads = 0, io_bytes = 0, io_service_ns = 0, io_slowest_ns = 0;
+            rex_io_take_read_totals(&io_reads, &io_bytes, &io_service_ns, &io_slowest_ns);
+#if defined(__ANDROID__)
+            // Per-thread on-CPU time and process page faults since the previous
+            // present. A thread whose wall time is far above its CPU time was
+            // blocked or not scheduled; major faults are pages read from storage.
+            static int32_t last_title_tid = 0, last_render_tid = 0;
+            static uint64_t last_title_cpu_ns = 0, last_render_cpu_ns = 0;
+            static long last_major_faults = -1, last_minor_faults = -1;
+            const int32_t title_tid = g_long_frame.title_tid.load(std::memory_order_relaxed);
+            const int32_t render_tid = g_long_frame.render_tid.load(std::memory_order_relaxed);
+            const uint64_t title_cpu_ns = LongFrameThreadCpuNs(title_tid);
+            const uint64_t render_cpu_ns = LongFrameThreadCpuNs(render_tid);
+            const bool title_cpu_valid = title_tid && title_tid == last_title_tid &&
+                                         title_cpu_ns >= last_title_cpu_ns && last_title_cpu_ns;
+            const bool render_cpu_valid = render_tid && render_tid == last_render_tid &&
+                                          render_cpu_ns >= last_render_cpu_ns && last_render_cpu_ns;
+            const double title_cpu_ms =
+                title_cpu_valid ? double(title_cpu_ns - last_title_cpu_ns) / 1e6 : -1.0;
+            const double render_cpu_ms =
+                render_cpu_valid ? double(render_cpu_ns - last_render_cpu_ns) / 1e6 : -1.0;
+            last_title_tid = title_tid;
+            last_render_tid = render_tid;
+            last_title_cpu_ns = title_cpu_ns;
+            last_render_cpu_ns = render_cpu_ns;
+            rusage usage{};
+            long major_faults = -1, minor_faults = -1;
+            if (getrusage(RUSAGE_SELF, &usage) == 0) {
+              if (last_major_faults >= 0) {
+                major_faults = usage.ru_majflt - last_major_faults;
+                minor_faults = usage.ru_minflt - last_minor_faults;
+              }
+              last_major_faults = usage.ru_majflt;
+              last_minor_faults = usage.ru_minflt;
+            }
+#endif
             const uint32_t threshold_ms = REXCVAR_GET(gta4_long_frame_report_ms);
             if (threshold_ms && last_present_tick) {
               const double ms_per_tick =
@@ -7121,6 +7282,61 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                     double(pipeline_compile_ticks) * ms_per_tick, texture_allocations,
                     double(texture_allocation_ticks) * ms_per_tick, texture_captures,
                     double(texture_capture_ticks) * ms_per_tick);
+                // Render-thread phases; "present" is the presenter's own work
+                // around the frame callback (image acquire and present).
+                const uint64_t rt_phase_ticks = rt_setup_ticks + rt_completion_ticks +
+                                                rt_texture_ticks + rt_record_ticks +
+                                                rt_finish_ticks;
+                const double rt_present_ms =
+                    recorder_ticks > rt_phase_ticks
+                        ? double(recorder_ticks - rt_phase_ticks) * ms_per_tick
+                        : 0.0;
+                std::string cpu_state = "n/a";
+#if defined(__ANDROID__)
+                // CPU speed now and its cap (cpu0 little, cpu4 big, cpu7 prime on
+                // MediaTek 4+3+1 / 4+4 layouts), and the core each thread last ran on.
+                cpu_state.clear();
+                for (int cpu : {0, 4, 7}) {
+                  char path[96];
+                  std::snprintf(path, sizeof(path),
+                                "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+                  const long long current = LongFrameReadNumber(path);
+                  std::snprintf(path, sizeof(path),
+                                "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", cpu);
+                  const long long cap = LongFrameReadNumber(path);
+                  cpu_state += fmt::format("{}cpu{}={}/{}MHz", cpu_state.empty() ? "" : " ", cpu,
+                                           current > 0 ? current / 1000 : -1,
+                                           cap > 0 ? cap / 1000 : -1);
+                }
+                cpu_state += fmt::format(" render-core={} title-core={}",
+                                         LongFrameLastCpu(render_tid), LongFrameLastCpu(title_tid));
+                const double title_cpu_report = title_cpu_ms;
+                const double render_cpu_report = render_cpu_ms;
+                const long major_report = major_faults;
+                const long minor_report = minor_faults;
+#else
+                const double title_cpu_report = -1.0;
+                const double render_cpu_report = -1.0;
+                const long major_report = -1;
+                const long minor_report = -1;
+#endif
+                REXLOG_WARN(
+                    "gta4-long-frame-detail: frame={} render: setup={:.1f} gpu-wait={:.1f} "
+                    "completion={:.1f} textures={:.1f} record={:.1f} finish={:.1f} "
+                    "present={:.1f} on-cpu={:.1f}ms | title: on-cpu={:.1f}ms queue-full={}/{:.1f}ms "
+                    "dxt-decoded={} convert={:.1f}ms | worker: shaders={}/{:.1f}ms | "
+                    "io: {} reads {:.2f}MB {:.1f}ms slowest={:.1f}ms | faults: major={} minor={} | {}",
+                    present.submitted_frame, double(rt_setup_ticks) * ms_per_tick,
+                    double(rt_gpu_wait_ticks) * ms_per_tick,
+                    double(rt_completion_ticks) * ms_per_tick,
+                    double(rt_texture_ticks) * ms_per_tick, double(rt_record_ticks) * ms_per_tick,
+                    double(rt_finish_ticks) * ms_per_tick, rt_present_ms, render_cpu_report,
+                    title_cpu_report, title_queue_waits,
+                    double(title_queue_wait_ticks) * ms_per_tick, texture_captures_decoded,
+                    double(texture_convert_ticks) * ms_per_tick, shader_registrations,
+                    double(shader_registration_ticks) * ms_per_tick, io_reads,
+                    double(io_bytes) / 1048576.0, double(io_service_ns) / 1e6,
+                    double(io_slowest_ns) / 1e6, major_report, minor_report, cpu_state);
               }
             }
             last_present_tick = now;
@@ -8469,6 +8685,12 @@ VkFormat Gta4NativeGraphicsSystem::GetDefaultVertexFormat(NativeVertexNumericTyp
 }
 
 void Gta4NativeGraphicsSystem::RegisterShader(const RegisterShaderCommand& command) {
+  const uint64_t long_frame_begin = rex::chrono::Clock::QueryHostTickCount();
+  const auto long_frame_record = MakeScopeExit([long_frame_begin] {
+    g_long_frame.shader_registration_ticks.fetch_add(
+        rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
+    g_long_frame.shader_registrations.fetch_add(1, std::memory_order_relaxed);
+  });
   static_assert(uint32_t(ShaderStage::kPixel) == kShaderOverrideStagePixel);
   static_assert(uint32_t(ShaderStage::kVertex) == kShaderOverrideStageVertex);
 
@@ -37478,6 +37700,12 @@ bool Gta4NativeGraphicsSystem::PublishFrame(
         rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
     g_long_frame.recorder_frames.fetch_add(1, std::memory_order_relaxed);
   });
+#if defined(__ANDROID__)
+  {
+    static thread_local const int32_t long_frame_tid = int32_t(gettid());
+    g_long_frame.render_tid.store(long_frame_tid, std::memory_order_relaxed);
+  }
+#endif
   native_flight_enabled_.store(gpu_flight::IsEnabled(), std::memory_order_relaxed);
   const bool detail_requested = CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeProfiler) &&
       !native_gpu_profile_state_.capture_complete && !native_gpu_profile_state_.export_started &&
@@ -37726,6 +37954,16 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
             CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeProfiler);
         profile::CpuPhaseScope detail_callback_phase(profile::CpuPhase::kSetup);
         const profile::CpuScope detail_callback_scope(profile::CpuOp::kCallback);
+        // Long-frame report: each mark adds the time since the previous mark
+        // to one phase; whatever follows the last mark counts as "finish".
+        uint64_t long_frame_phase_tick = rex::chrono::Clock::QueryHostTickCount();
+        const auto long_frame_phase = [&long_frame_phase_tick](std::atomic<uint64_t>& phase) {
+          const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+          phase.fetch_add(now - long_frame_phase_tick, std::memory_order_relaxed);
+          long_frame_phase_tick = now;
+        };
+        const auto long_frame_phase_finish =
+            MakeScopeExit([&long_frame_phase] { long_frame_phase(g_long_frame.rt_finish_ticks); });
         const uint64_t native_profile_callback_begin =
             native_profiler_enabled ? rex::chrono::Clock::QueryHostTickCount() : 0;
         uint64_t native_profile_wait_ticks = 0;
@@ -37779,6 +38017,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
           return false;
         }
         detail_callback_phase.Set(profile::CpuPhase::kCompletion);
+        long_frame_phase(g_long_frame.rt_setup_ticks);
         const uint64_t native_profile_wait_begin =
             native_profiler_enabled ? rex::chrono::Clock::QueryHostTickCount() : 0;
         uint64_t native_profile_completion_processing_ticks = 0;
@@ -37825,6 +38064,9 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         }
         frame_context_tokens_[active_frame_slot_] = *frame_token;
         frame_context_serials_[active_frame_slot_] = 0;
+        long_frame_phase(g_long_frame.rt_completion_ticks);
+        g_long_frame.rt_gpu_wait_ticks.fetch_add(native_profile_wait_ticks,
+                                                 std::memory_order_relaxed);
         detail_callback_phase.Set(profile::CpuPhase::kHousekeeping);
         const uint64_t native_profile_housekeeping_begin =
             native_profiler_enabled ? rex::chrono::Clock::QueryHostTickCount() : 0;
@@ -38009,6 +38251,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         temporal_presenter_acquired_ = false;
 
         detail_callback_phase.Set(profile::CpuPhase::kTextures);
+        long_frame_phase(g_long_frame.rt_setup_ticks);
         const uint64_t native_profile_texture_begin =
             native_profile_frame_started ? rex::chrono::Clock::QueryHostTickCount() : 0;
         SwitchNativeGpuProfileRange(command_buffer_, performance::GpuRange::kTexturePreparation);
@@ -38074,6 +38317,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         bool presenter_transfer_written = false;
         bool presenter_written = false;
         detail_callback_phase.Set(profile::CpuPhase::kRecording);
+        long_frame_phase(g_long_frame.rt_texture_ticks);
         const uint64_t native_profile_record_begin =
             native_profile_frame_started ? rex::chrono::Clock::QueryHostTickCount() : 0;
         SwitchNativeGpuProfileRange(command_buffer_, performance::GpuRange::kUnattributed);
@@ -38113,6 +38357,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         }
 
         detail_callback_phase.Set(profile::CpuPhase::kFinalize);
+        long_frame_phase(g_long_frame.rt_record_ticks);
         const uint64_t native_profile_finalize_begin =
             native_profile_frame_started ? rex::chrono::Clock::QueryHostTickCount() : 0;
         SwitchNativeGpuProfileRange(command_buffer_, performance::GpuRange::kFrameRelease);

@@ -43,6 +43,9 @@ struct ReadTelemetry {
   std::atomic<int64_t> in_flight{0};
   std::atomic<int64_t> max_in_flight{0};
   std::atomic<int64_t> last_report_ns{0};
+  // Separate totals for rex_io_take_read_totals (the renderer's long-frame
+  // report); the fields above are reset by the 2-second io log line.
+  std::atomic<uint64_t> take_reads{0}, take_bytes{0}, take_service_ns{0}, take_slowest_ns{0};
 };
 ReadTelemetry g_read_telemetry;
 int64_t TelemetryNowNs() {
@@ -62,6 +65,16 @@ void TelemetryEnd(int64_t begin_ns, uint32_t bytes, bool async) {
   t.bytes.fetch_add(bytes);
   const int64_t now = TelemetryNowNs();
   t.service_ns.fetch_add(uint64_t(now - begin_ns));
+  {
+    const uint64_t service = uint64_t(now - begin_ns);
+    t.take_reads.fetch_add(1, std::memory_order_relaxed);
+    t.take_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    t.take_service_ns.fetch_add(service, std::memory_order_relaxed);
+    uint64_t slowest = t.take_slowest_ns.load(std::memory_order_relaxed);
+    while (service > slowest &&
+           !t.take_slowest_ns.compare_exchange_weak(slowest, service, std::memory_order_relaxed)) {
+    }
+  }
   int64_t last = t.last_report_ns.load();
   if (now - last > 2000000000ll && t.last_report_ns.compare_exchange_strong(last, now)) {
     const uint64_t reads = t.reads.exchange(0), async_reads = t.async_reads.exchange(0);
@@ -78,6 +91,22 @@ void TelemetryEnd(int64_t begin_ns, uint32_t bytes, bool async) {
   }
 }
 }  // namespace
+
+// Guest file reads since the previous call; used by the gta4-native renderer's
+// long-frame report (one caller). Plain C name so the renderer plugin can
+// declare it without a header.
+extern "C"
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("default")))
+#endif
+    void rex_io_take_read_totals(uint64_t* reads, uint64_t* bytes, uint64_t* service_ns,
+                                 uint64_t* slowest_ns) {
+  auto& t = g_read_telemetry;
+  *reads = t.take_reads.exchange(0, std::memory_order_relaxed);
+  *bytes = t.take_bytes.exchange(0, std::memory_order_relaxed);
+  *service_ns = t.take_service_ns.exchange(0, std::memory_order_relaxed);
+  *slowest_ns = t.take_slowest_ns.exchange(0, std::memory_order_relaxed);
+}
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
