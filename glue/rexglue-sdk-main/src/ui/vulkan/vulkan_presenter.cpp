@@ -1740,10 +1740,16 @@ void VulkanPresenter::PollPresentationTiming() {
       lead = display_refresh_ns_;
       while (lead < 16'000'000) lead += display_refresh_ns_;
     }
-    if (lead != frame_pacer().late_resync_lead()) {
+    const uint64_t previous_lead = frame_pacer().late_resync_lead();
+    if (lead != previous_lead) {
       frame_pacer().SetLateResyncLead(lead);
-      REXLOG_INFO("FramePacer late-resync lead={:.2f} ms (display refresh {:.2f} ms)",
-                  double(lead) / 1e6, double(display_refresh_ns_) / 1e6);
+      // The driver's refresh duration jitters by a few nanoseconds between
+      // queries; log only real changes (more than 0.1 ms or on/off).
+      const uint64_t change = lead > previous_lead ? lead - previous_lead : previous_lead - lead;
+      if (!lead || !previous_lead || change > 100'000) {
+        REXLOG_INFO("FramePacer late-resync lead={:.2f} ms (display refresh {:.2f} ms)",
+                    double(lead) / 1e6, double(display_refresh_ns_) / 1e6);
+      }
     }
   }
   // Bounded, nonblocking query on the same owner that exclusively uses the
