@@ -316,19 +316,33 @@ public class LibertyActivity extends SDLActivity {
         // and the whole process log is recorded into files/debug_logs/.
         applyPerformanceTestArguments(arguments);
         mDebugLog = getIntent() != null && getIntent().getBooleanExtra(EXTRA_DEBUG_LOG, false);
-        if (mDebugLog) {
-            // Keep any categories args.txt asked for (native-profiler, for one)
-            // and add logging, instead of dropping them: a profile capture and
-            // a debug log can then run together.
-            String keptCategories = "";
-            for (String argument : arguments) {
-                for (String prefix : new String[] {"--diagnostics_categories=",
-                                                   "--diagnostics-categories="}) {
-                    if (argument.startsWith(prefix)) {
-                        keptCategories = argument.substring(prefix.length()).trim();
+        // Several --diagnostics_categories lines (args.txt, overlay) are merged
+        // into one: the runtime keeps only the last and would silently drop the
+        // others (e.g. "presenter" lost to a later "native-profiler" line).
+        java.util.LinkedHashSet<String> categories = new java.util.LinkedHashSet<>();
+        for (String argument : arguments) {
+            for (String prefix : new String[] {"--diagnostics_categories=",
+                                               "--diagnostics-categories="}) {
+                if (argument.startsWith(prefix)) {
+                    for (String category : argument.substring(prefix.length()).split(",")) {
+                        if (!category.trim().isEmpty()) {
+                            categories.add(category.trim().toLowerCase(java.util.Locale.ROOT));
+                        }
                     }
                 }
             }
+        }
+        final String keptCategories =
+                categories.contains("all") ? "all" : String.join(",", categories);
+        if (!mDebugLog && !categories.isEmpty()) {
+            arguments.removeIf(a -> a.startsWith("--diagnostics_categories=")
+                    || a.startsWith("--diagnostics-categories="));
+            arguments.add("--diagnostics_categories=" + keptCategories);
+        }
+        if (mDebugLog) {
+            // Keep the categories args.txt asked for (native-profiler, for one)
+            // and add logging, instead of dropping them: a profile capture and
+            // a debug log can then run together.
             arguments.removeIf(a -> a.startsWith("--diagnostics") || a.startsWith("--log_level"));
             arguments.add("--log_level=info");
             arguments.add("--diagnostics=true");
