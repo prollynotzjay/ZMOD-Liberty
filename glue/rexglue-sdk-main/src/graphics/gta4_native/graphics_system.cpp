@@ -559,6 +559,10 @@ REXCVAR_DEFINE_BOOL(gta4_native_reuse_lighting_passes, true, "GTA IV/Graphics/Na
                     "Keep compatible stencil-only light setup draws inside the active lighting pass");
 REXCVAR_DEFINE_BOOL(gta4_native_batch_texture_uploads, true, "GTA IV/Graphics/Native Renderer",
                     "Batch independent texture uploads before publishing the frame's draw bindings");
+REXCVAR_DEFINE_UINT32(gta4_long_frame_report_ms, 70, "GTA IV/Diagnostics",
+                      "Log what each thread did during any title frame longer than this many "
+                      "milliseconds (pipelines, textures, render-thread wait); 0 turns it off")
+    .range(0, 10000);
 REXCVAR_DEFINE_BOOL(gta4_native_texture_suballocation, true, "GTA IV/Graphics/Native Renderer",
                     "Place CPU-uploaded textures in shared memory blocks (VMA) instead of one "
                     "driver allocation per texture; cuts texture-streaming hitches");
@@ -2959,6 +2963,25 @@ std::atomic<bool> g_decode_dxt_textures{false};
 // With DXT decoding: DXT1 goes to 16-bit A1R5G5B5 (enough for its 5:6:5
 // colors and 1-bit alpha) instead of R8G8B8A8 when the GPU can sample it.
 std::atomic<bool> g_decode_dxt1_to_a1r5g5b5{false};
+
+// Long-frame report (gta4_long_frame_report_ms): work done on each thread since
+// the previous presented title frame, in host ticks. Writers add with relaxed
+// atomics; the render worker exchanges them to zero at every present, so one
+// report covers exactly one title-frame interval. Always on: the cost is a
+// clock read around rare operations (uncached texture captures, texture image
+// allocations, pipeline misses) and one per recorded frame.
+struct LongFrameCounters {
+  std::atomic<uint64_t> recorder_ticks{0};
+  std::atomic<uint64_t> recorder_frames{0};
+  std::atomic<uint64_t> pipeline_creates{0};
+  std::atomic<uint64_t> pipeline_compile_ticks{0};
+  std::atomic<uint64_t> pipeline_wait_ticks{0};
+  std::atomic<uint64_t> texture_allocations{0};
+  std::atomic<uint64_t> texture_allocation_ticks{0};
+  std::atomic<uint64_t> texture_captures{0};
+  std::atomic<uint64_t> texture_capture_ticks{0};
+};
+LongFrameCounters g_long_frame;
 
 bool IsDecodedDxtFormat(xenos::TextureFormat base_format) {
   return g_decode_dxt_textures.load(std::memory_order_relaxed) &&
@@ -5520,7 +5543,12 @@ Gta4NativeGraphicsSystem::CaptureTextureResource(uint32_t handle,
     slot.handle = 0;
   }
   bool cacheable = false;
+  const uint64_t long_frame_capture_begin = rex::chrono::Clock::QueryHostTickCount();
   auto resource = CaptureTextureResourceUncached(handle, fetch, stage, cacheable);
+  g_long_frame.texture_capture_ticks.fetch_add(
+      rex::chrono::Clock::QueryHostTickCount() - long_frame_capture_begin,
+      std::memory_order_relaxed);
+  g_long_frame.texture_captures.fetch_add(1, std::memory_order_relaxed);
   if (cacheable && resource) {
     slot.handle = handle;
     slot.fetch = fetch_words;
@@ -7051,8 +7079,52 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
           // Hand the assembled frame to the recorder and start on the next.
           MarkFrameTimeline(present.submitted_frame, kTimelineWorkerPresent);
           const uint64_t handoff_wait_begin = profile::CpuTick();
+          const uint64_t long_frame_handoff_begin = rex::chrono::Clock::QueryHostTickCount();
           WaitForFrameRecorderIdle();
           pipeline_present_wait_ticks_ += profile::CpuTick() - handoff_wait_begin;
+          {
+            // Long-frame report. The interval between presents is the title
+            // frame time; handoff = this worker waiting for the recorder to
+            // finish the previous frame. The counters are drained on every
+            // present so each report covers exactly this interval. A long
+            // interval with little handoff, pipeline and texture time points
+            // at the title side (game code, streaming, I/O).
+            static uint64_t last_present_tick = 0;
+            const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+            const auto take = [](std::atomic<uint64_t>& counter) {
+              return counter.exchange(0, std::memory_order_relaxed);
+            };
+            const uint64_t recorder_ticks = take(g_long_frame.recorder_ticks);
+            const uint64_t recorder_frames = take(g_long_frame.recorder_frames);
+            const uint64_t pipeline_creates = take(g_long_frame.pipeline_creates);
+            const uint64_t pipeline_compile_ticks = take(g_long_frame.pipeline_compile_ticks);
+            const uint64_t pipeline_wait_ticks = take(g_long_frame.pipeline_wait_ticks);
+            const uint64_t texture_allocations = take(g_long_frame.texture_allocations);
+            const uint64_t texture_allocation_ticks = take(g_long_frame.texture_allocation_ticks);
+            const uint64_t texture_captures = take(g_long_frame.texture_captures);
+            const uint64_t texture_capture_ticks = take(g_long_frame.texture_capture_ticks);
+            const uint32_t threshold_ms = REXCVAR_GET(gta4_long_frame_report_ms);
+            if (threshold_ms && last_present_tick) {
+              const double ms_per_tick =
+                  1000.0 / double(rex::chrono::Clock::QueryHostTickFrequency());
+              const double interval_ms = double(now - last_present_tick) * ms_per_tick;
+              if (interval_ms >= double(threshold_ms)) {
+                REXLOG_WARN(
+                    "gta4-long-frame: frame={} interval={:.0f}ms handoff-wait={:.1f}ms "
+                    "render-thread={:.1f}ms/{}f pipelines-new={} pipeline-wait={:.1f}ms "
+                    "pipeline-compile={:.1f}ms textures-new={} texture-alloc={:.1f}ms "
+                    "title-texture-capture={}/{:.1f}ms",
+                    present.submitted_frame, interval_ms,
+                    double(now - long_frame_handoff_begin) * ms_per_tick,
+                    double(recorder_ticks) * ms_per_tick, recorder_frames, pipeline_creates,
+                    double(pipeline_wait_ticks) * ms_per_tick,
+                    double(pipeline_compile_ticks) * ms_per_tick, texture_allocations,
+                    double(texture_allocation_ticks) * ms_per_tick, texture_captures,
+                    double(texture_capture_ticks) * ms_per_tick);
+              }
+            }
+            last_present_tick = now;
+          }
           MarkFrameTimeline(present.submitted_frame, kTimelineWorkerHandoff);
           SwapAssemblyFrame();
           recording_release_effects_.swap(assembly_release_effects_);
@@ -17590,6 +17662,7 @@ VkPipeline Gta4NativeGraphicsSystem::PublishNativePipeline(
                               memory::LifecycleReason::kCacheMiss, NativePipelineKeyHash{}(key), 0,
                               0, sizeof(NativePipeline), sizeof(NativePipeline), 0,
                               diagnostic_submitted_frame_);
+  g_long_frame.pipeline_creates.fetch_add(1, std::memory_order_relaxed);
   if (IsNativeGpuProfileFrameActive()) {
     AddNativeGpuProfileCounter(performance::Counter::kPipelineCreates);
   } else {
@@ -17602,6 +17675,8 @@ VkPipeline Gta4NativeGraphicsSystem::PublishNativePipeline(
 
 void Gta4NativeGraphicsSystem::RecordNativePipelineTiming(uint64_t compile_ticks,
                                                           uint64_t wait_ticks) {
+  g_long_frame.pipeline_compile_ticks.fetch_add(compile_ticks, std::memory_order_relaxed);
+  g_long_frame.pipeline_wait_ticks.fetch_add(wait_ticks, std::memory_order_relaxed);
   if (IsNativeGpuProfileFrameActive()) {
     auto& builder = native_gpu_profile_state_.frames[active_frame_slot_].sample_builder;
     builder.AddCpuRange(performance::CpuRange::kPipelineCompileJobs, compile_ticks);
@@ -18492,6 +18567,12 @@ void Gta4NativeGraphicsSystem::TrimTextureAllocationPool(bool all) {
 bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInfo& image_info,
                                                           NativeTextureImage& image) {
   const profile::CpuScope profile_scope(profile::CpuOp::kTextureAllocate);
+  const uint64_t long_frame_begin = rex::chrono::Clock::QueryHostTickCount();
+  const auto long_frame_record = MakeScopeExit([long_frame_begin] {
+    g_long_frame.texture_allocation_ticks.fetch_add(
+        rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
+    g_long_frame.texture_allocations.fetch_add(1, std::memory_order_relaxed);
+  });
 
   auto* vulkan_provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
   const ui::vulkan::VulkanDevice* vulkan_device =
@@ -37391,6 +37472,12 @@ bool Gta4NativeGraphicsSystem::PublishFrame(
     const PresentCommand& present,
     const std::shared_ptr<const NativeTextureResource>& present_source,
     const std::shared_ptr<const EnvironmentalDataV2>& environmental_data) {
+  const uint64_t long_frame_begin = rex::chrono::Clock::QueryHostTickCount();
+  const auto long_frame_record = MakeScopeExit([long_frame_begin] {
+    g_long_frame.recorder_ticks.fetch_add(
+        rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
+    g_long_frame.recorder_frames.fetch_add(1, std::memory_order_relaxed);
+  });
   native_flight_enabled_.store(gpu_flight::IsEnabled(), std::memory_order_relaxed);
   const bool detail_requested = CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeProfiler) &&
       !native_gpu_profile_state_.capture_complete && !native_gpu_profile_state_.export_started &&
