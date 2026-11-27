@@ -115,20 +115,33 @@ class BusyThreads {
         // be left on slow cores or clocks while the game crowds the CPU, the
         // 32-block output queue drains, and silence is played (crackle) even
         // at a steady 30 FPS. They are always added to the session.
+        // Downstream of them, SDL's audio thread ("SDLAudioPump", named in
+        // sdl_audio_driver.cpp) and AAudio's callback thread (unnamed, but run
+        // at audio priority or real-time) carry the audio to Android; Android's
+        // own statistics showed the output underrunning about 7% of the time
+        // while neither was boosted. Threads at nice <= -16 (Android's audio
+        // priority) or SCHED_FIFO/RR are therefore added as well.
+        bool audio = false;
         if (const size_t name_begin = stat.find('('); name_begin != std::string::npos &&
                                                        name_begin < name_end) {
           const std::string_view name(stat.data() + name_begin + 1, name_end - name_begin - 1);
-          if (name.rfind("Audio Worker", 0) == 0 || name.rfind("XMA Decoder", 0) == 0) {
-            audio_threads_.push_back(tid);
-          }
+          audio = name.rfind("Audio Worker", 0) == 0 || name.rfind("XMA Decoder", 0) == 0 ||
+                  name.rfind("SDLAudioPump", 0) == 0;
         }
-        // Fields after the name start at 3 (state); utime is 14, stime 15.
+        // Fields after the name start at 3 (state); utime is 14, stime 15,
+        // nice 19, scheduling policy 41.
         std::istringstream fields(stat.substr(name_end + 2));
         std::string field;
         uint64_t utime = 0, stime = 0;
-        for (int index = 3; index <= 15 && fields >> field; ++index) {
+        long nice = 0, policy = 0;
+        for (int index = 3; index <= 41 && fields >> field; ++index) {
           if (index == 14) utime = std::strtoull(field.c_str(), nullptr, 10);
           if (index == 15) stime = std::strtoull(field.c_str(), nullptr, 10);
+          if (index == 19) nice = std::strtol(field.c_str(), nullptr, 10);
+          if (index == 41) policy = std::strtol(field.c_str(), nullptr, 10);
+        }
+        if (audio || nice <= -16 || policy == 1 || policy == 2) {
+          audio_threads_.push_back(tid);
         }
         ticks[tid] = utime + stime;
         const auto last = last_ticks_.find(tid);
