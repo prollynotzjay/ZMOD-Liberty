@@ -568,7 +568,7 @@ REXCVAR_DEFINE_UINT32(gta4_long_frame_report_ms, 70, "GTA IV/Diagnostics",
                       "Log what each thread did during any title frame longer than this many "
                       "milliseconds (pipelines, textures, render-thread wait); 0 turns it off")
     .range(0, 10000);
-REXCVAR_DEFINE_BOOL(gta4_native_dxt1_astc, false, "GTA IV/Graphics/Native Renderer",
+REXCVAR_DEFINE_BOOL(gta4_native_dxt1_astc, true, "GTA IV/Graphics/Native Renderer",
                     "On GPUs without BC textures (Mali): store DXT1 textures as ASTC 4x4 "
                     "(8 bits per pixel, no CPU decode) instead of A1R5G5B5/RGBA8. A startup "
                     "self-test turns it off if the transcoder does not match")
