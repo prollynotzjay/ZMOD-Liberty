@@ -81,6 +81,9 @@ struct Tables {
   bool trit_complete = false;
   // Nearest QUANT_128 code (unquantized as v << 1 | v >> 6) for each 8-bit value.
   uint8_t q128[256] = {};
+  // Encoding B: five consecutive DXT1 selectors (10 bits) -> the packed trit
+  // byte of their QUANT_3 weights, [1] with the weights mirrored (2 - w).
+  uint8_t trit_group[2][1024] = {};
 
   Tables() {
     bool seen[243] = {};
@@ -106,6 +109,17 @@ struct Tables {
         }
       }
       q128[c] = uint8_t(best);
+    }
+    static constexpr uint8_t kMap3[4] = {0, 2, 1, 0};
+    for (uint32_t mirrored = 0; mirrored < 2; ++mirrored) {
+      for (uint32_t selectors = 0; selectors < 1024; ++selectors) {
+        uint32_t index = 0;
+        for (uint32_t k = 0, scale = 1; k < 5; ++k, scale *= 3) {
+          const uint32_t w = kMap3[(selectors >> (2 * k)) & 3u];
+          index += (mirrored ? 2 - w : w) * scale;
+        }
+        trit_group[mirrored][selectors] = trit_encode[index];
+      }
     }
   }
 };
@@ -147,6 +161,31 @@ struct WeightWriter {
   }
 };
 
+inline uint32_t Reverse32(uint32_t v) {
+  v = ((v >> 1) & 0x55555555u) | ((v & 0x55555555u) << 1);
+  v = ((v >> 2) & 0x33333333u) | ((v & 0x33333333u) << 2);
+  v = ((v >> 4) & 0x0F0F0F0Fu) | ((v & 0x0F0F0F0Fu) << 4);
+  v = ((v >> 8) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8);
+  return (v >> 16) | (v << 16);
+}
+
+// Encodings A and B as two 64-bit words: header (mode, one partition, CEM 8)
+// at bit 0, six 8-bit endpoints from bit 17, and a weight stream of at most
+// 32 bits written bit-reversed from bit 127 down (stream bit p -> block bit
+// 127 - p). Same bits as Block128/WeightWriter, without the per-bit loops.
+inline void StoreSinglePlaneBlock(uint32_t mode, const uint32_t e0[3], const uint32_t e1[3],
+                                  uint32_t weight_stream, uint8_t out[16]) {
+  const uint64_t endpoints = uint64_t(e0[0]) | (uint64_t(e1[0]) << 8) |
+                             (uint64_t(e0[1]) << 16) | (uint64_t(e1[1]) << 24) |
+                             (uint64_t(e0[2]) << 32) | (uint64_t(e1[2]) << 40);
+  const uint64_t lo = uint64_t(mode) | (uint64_t(8) << 13) | (endpoints << 17);
+  const uint64_t hi = (endpoints >> 47) | (uint64_t(Reverse32(weight_stream)) << 32);
+  for (uint32_t i = 0; i < 8; ++i) {
+    out[i] = uint8_t(lo >> (8 * i));
+    out[8 + i] = uint8_t(hi >> (8 * i));
+  }
+}
+
 // QUANT_3 (trits only): per 5-value group, after value k emit these bits of T.
 inline void PutTrits(WeightWriter& writer, const uint8_t* values, uint32_t count) {
   static constexpr uint8_t kFirst[5] = {0, 2, 4, 5, 7};
@@ -185,63 +224,46 @@ inline void TranscodeBc1BlockToAstc4x4(const uint8_t bc1[8], uint8_t astc[16]) {
   uint32_t p0[3], p1[3];
   Expand565(c0, p0);
   Expand565(c1, p1);
-  uint8_t index[16];
-  bool transparent = false;
-  for (uint32_t i = 0; i < 16; ++i) {
-    index[i] = uint8_t((selectors >> (2 * i)) & 3u);
-    transparent |= index[i] == 3;
-  }
+  // Index 3 (both selector bits set) anywhere = transparent black is used.
+  const bool transparent = (selectors & (selectors >> 1) & 0x55555555u) != 0;
   const uint32_t sum0 = p0[0] + p0[1] + p0[2];
   const uint32_t sum1 = p1[0] + p1[1] + p1[2];
-  Block128 block;
-  WeightWriter weights{block};
+  const bool mirrored = sum1 < sum0;
+  const uint32_t* e0 = mirrored ? p1 : p0;
+  const uint32_t* e1 = mirrored ? p0 : p1;
 
   if (c0 > c1) {
-    // A. DXT1 index -> QUANT_4 symbol.
-    static constexpr uint8_t kMap[4] = {0, 3, 1, 2};
-    uint8_t w[16];
-    for (uint32_t i = 0; i < 16; ++i) w[i] = kMap[index[i]];
-    const uint32_t* e0 = p0;
-    const uint32_t* e1 = p1;
-    if (sum1 < sum0) {
-      std::swap(e0, e1);
-      for (uint32_t i = 0; i < 16; ++i) w[i] = uint8_t(3 - w[i]);
-    }
-    block.Put(0, kModeQuant4Single, 11);
-    block.Put(11, 0, 2);  // one partition
-    block.Put(13, 8, 4);  // CEM 8
-    const uint32_t values[6] = {e0[0], e1[0], e0[1], e1[1], e0[2], e1[2]};
-    for (uint32_t k = 0; k < 6; ++k) block.Put(17 + 8 * k, values[k], 8);
-    for (uint32_t i = 0; i < 16; ++i) {
-      weights.Bit(w[i]);
-      weights.Bit(w[i] >> 1);
-    }
-    block.Store(astc);
+    // A. DXT1 index -> QUANT_4 symbol {0, 3, 1, 2}: bit 0 = s0 ^ s1, bit 1 = s0
+    // for selector bits s1 s0; mirrored weights (3 - w) are the complement.
+    // Stream: texel i's bit 0 then bit 1, i.e. the 2-bit symbols packed LSB first.
+    const uint32_t low = selectors & 0x55555555u;
+    const uint32_t high = (selectors >> 1) & 0x55555555u;
+    uint32_t stream = (low ^ high) | (low << 1);
+    if (mirrored) stream = ~stream;
+    StoreSinglePlaneBlock(kModeQuant4Single, e0, e1, stream, astc);
     return;
   }
 
   // 3-color DXT1: index 0 -> c0, 1 -> c1, 2 -> midpoint; trits 0, 2, 1.
   static constexpr uint8_t kMap3[4] = {0, 2, 1, 0};
   if (!transparent) {
-    // B.
-    uint8_t w[16];
-    for (uint32_t i = 0; i < 16; ++i) w[i] = kMap3[index[i]];
-    const uint32_t* e0 = p0;
-    const uint32_t* e1 = p1;
-    if (sum1 < sum0) {
-      std::swap(e0, e1);
-      for (uint32_t i = 0; i < 16; ++i) w[i] = uint8_t(2 - w[i]);
-    }
-    block.Put(0, kModeQuant3Single, 11);
-    block.Put(11, 0, 2);
-    block.Put(13, 8, 4);
-    const uint32_t values[6] = {e0[0], e1[0], e0[1], e1[1], e0[2], e1[2]};
-    for (uint32_t k = 0; k < 6; ++k) block.Put(17 + 8 * k, values[k], 8);
-    PutTrits(weights, w, 16);
-    block.Store(astc);
+    // B. Three full 5-trit groups (8 bits each) and one 1-trit group (2 bits):
+    // 26 stream bits, packed LSB first.
+    const Tables& tables = GetTables();
+    const auto* group = tables.trit_group[mirrored ? 1 : 0];
+    const uint32_t last = kMap3[selectors >> 30];
+    const uint32_t stream =
+        uint32_t(group[selectors & 0x3FFu]) | (uint32_t(group[(selectors >> 10) & 0x3FFu]) << 8) |
+        (uint32_t(group[(selectors >> 20) & 0x3FFu]) << 16) |
+        ((uint32_t(tables.trit_encode[mirrored ? 2 - last : last]) & 3u) << 24);
+    StoreSinglePlaneBlock(kModeQuant3Single, e0, e1, stream, astc);
     return;
   }
 
+  Block128 block;
+  WeightWriter weights{block};
+  uint8_t index[16];
+  for (uint32_t i = 0; i < 16; ++i) index[i] = uint8_t((selectors >> (2 * i)) & 3u);
   // C. Dual plane: plane 0 = RGB weights, plane 1 = alpha weights.
   const Tables& tables = GetTables();
   uint8_t wc[16], wa[16];
