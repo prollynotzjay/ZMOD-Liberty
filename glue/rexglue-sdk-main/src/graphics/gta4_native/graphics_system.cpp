@@ -12,6 +12,7 @@
 #include <cstdio>
 #endif
 #include "native_pipeline_stats.h"
+#include "native_astc_transcode.h"
 #include "native_gpu_counters.h"
 #include "native_spirv_descriptor_remap.h"
 #include "native_bc_decode.h"
@@ -567,6 +568,11 @@ REXCVAR_DEFINE_UINT32(gta4_long_frame_report_ms, 70, "GTA IV/Diagnostics",
                       "Log what each thread did during any title frame longer than this many "
                       "milliseconds (pipelines, textures, render-thread wait); 0 turns it off")
     .range(0, 10000);
+REXCVAR_DEFINE_BOOL(gta4_native_dxt1_astc, false, "GTA IV/Graphics/Native Renderer",
+                    "On GPUs without BC textures (Mali): store DXT1 textures as ASTC 4x4 "
+                    "(8 bits per pixel, no CPU decode) instead of A1R5G5B5/RGBA8. A startup "
+                    "self-test turns it off if the transcoder does not match")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(gta4_native_texture_suballocation, true, "GTA IV/Graphics/Native Renderer",
                     "Place CPU-uploaded textures in shared memory blocks (VMA) instead of one "
                     "driver allocation per texture; cuts texture-streaming hitches");
@@ -2967,6 +2973,20 @@ std::atomic<bool> g_decode_dxt_textures{false};
 // With DXT decoding: DXT1 goes to 16-bit A1R5G5B5 (enough for its 5:6:5
 // colors and 1-bit alpha) instead of R8G8B8A8 when the GPU can sample it.
 std::atomic<bool> g_decode_dxt1_to_a1r5g5b5{false};
+// With DXT decoding: DXT1 blocks are transcoded 1:1 to ASTC 4x4
+// (native_astc_transcode.h) instead of being decoded to pixels. Takes
+// priority over A1R5G5B5. Set only if the device enabled ASTC LDR, the format
+// is sampleable and the transcoder passed its self-test.
+std::atomic<bool> g_transcode_dxt1_to_astc{false};
+
+// Texture captures per guest format family since the last report (DXT1,
+// DXT2/3, DXT4/5, everything else), with their host payload bytes, so the
+// share of each format is known before more of them get transcoded.
+struct TextureFormatStats {
+  std::array<std::atomic<uint64_t>, 4> count{};
+  std::array<std::atomic<uint64_t>, 4> bytes{};
+};
+TextureFormatStats g_texture_format_stats;
 
 // Long-frame report (gta4_long_frame_report_ms): work done on each thread since
 // the previous presented title frame, in host ticks. Writers add with relaxed
@@ -3082,17 +3102,35 @@ void ConfigureDxtDecoding(const ui::vulkan::VulkanDevice* vulkan_device) {
                          format_usable(VK_FORMAT_BC2_UNORM_BLOCK) &&
                          format_usable(VK_FORMAT_BC3_UNORM_BLOCK);
   const bool dxt1_16bit = !supported && format_usable(VK_FORMAT_A1R5G5B5_UNORM_PACK16);
+  bool dxt1_astc = false;
+  if (!supported && REXCVAR_GET(gta4_native_dxt1_astc)) {
+    const bool device_astc = vulkan_device->properties().textureCompressionASTC_LDR;
+    const bool format_astc = format_usable(VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
+    const uint32_t self_test = device_astc && format_astc ? astc::Bc1ToAstcSelfTest() : 0;
+    dxt1_astc = device_astc && format_astc && self_test == 0;
+    REXLOG_WARN("gta4-native-astc: dxt1-astc={} device-astc-ldr={} astc4x4-sampleable={} "
+                "self-test={}",
+                dxt1_astc, device_astc, format_astc,
+                !(device_astc && format_astc) ? "skipped"
+                : self_test == 0              ? "passed"
+                                              : fmt::format("FAILED at {}", self_test));
+  }
   g_decode_dxt_textures.store(!supported, std::memory_order_relaxed);
-  g_decode_dxt1_to_a1r5g5b5.store(dxt1_16bit, std::memory_order_relaxed);
+  g_decode_dxt1_to_a1r5g5b5.store(dxt1_16bit && !dxt1_astc, std::memory_order_relaxed);
+  g_transcode_dxt1_to_astc.store(dxt1_astc, std::memory_order_relaxed);
   if (!supported) {
     REXLOG_WARN("gta4-native: the GPU cannot sample BC1/BC2/BC3; DXT textures are decoded on the "
                 "CPU (DXT1 to {}, DXT3/DXT5 to R8G8B8A8)",
-                dxt1_16bit ? "A1R5G5B5" : "R8G8B8A8");
+                dxt1_astc ? "ASTC 4x4" : dxt1_16bit ? "A1R5G5B5" : "R8G8B8A8");
   }
 }
 
 VkFormat ConvertTextureFormat(xenos::TextureFormat format) {
   if (IsDecodedDxtFormat(GetBaseFormat(format))) {
+    if (GetBaseFormat(format) == xenos::TextureFormat::k_DXT1 &&
+        g_transcode_dxt1_to_astc.load(std::memory_order_relaxed)) {
+      return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+    }
     return GetBaseFormat(format) == xenos::TextureFormat::k_DXT1 &&
                    g_decode_dxt1_to_a1r5g5b5.load(std::memory_order_relaxed)
                ? VK_FORMAT_A1R5G5B5_UNORM_PACK16
@@ -5656,6 +5694,16 @@ Gta4NativeGraphicsSystem::CaptureTextureResource(uint32_t handle,
       IsDecodedDxtFormat(GetBaseFormat(resource->info.format))) {
     g_long_frame.texture_captures_decoded.fetch_add(1, std::memory_order_relaxed);
   }
+  if (resource && !resource->gpu_produced) {
+    const xenos::TextureFormat base = GetBaseFormat(resource->info.format);
+    const size_t family = base == xenos::TextureFormat::k_DXT1     ? 0
+                          : base == xenos::TextureFormat::k_DXT2_3 ? 1
+                          : base == xenos::TextureFormat::k_DXT4_5 ? 2
+                                                                   : 3;
+    g_texture_format_stats.count[family].fetch_add(1, std::memory_order_relaxed);
+    g_texture_format_stats.bytes[family].fetch_add(resource->payload.size(),
+                                                   std::memory_order_relaxed);
+  }
   if (cacheable && resource) {
     slot.handle = handle;
     slot.fetch = fetch_words;
@@ -6003,11 +6051,17 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
 
   const FormatInfo* guest_format_info = info.format_info();
   const xenos::TextureFormat base_format = GetBaseFormat(info.format);
-  const bool decode_dxt = IsDecodedDxtFormat(base_format);
+  // DXT1 -> ASTC 4x4: a block-to-block rewrite (8 -> 16 bytes per 4x4 block), so
+  // it uses the layout of a 16-byte 4x4 block format and no pixel expansion.
+  const bool transcode_dxt1_astc = base_format == xenos::TextureFormat::k_DXT1 &&
+                                   IsDecodedDxtFormat(base_format) &&
+                                   g_transcode_dxt1_to_astc.load(std::memory_order_relaxed);
+  const bool decode_dxt = IsDecodedDxtFormat(base_format) && !transcode_dxt1_astc;
   const bool decode_dxt1_16bit = decode_dxt && base_format == xenos::TextureFormat::k_DXT1 &&
                                  g_decode_dxt1_to_a1r5g5b5.load(std::memory_order_relaxed);
   const FormatInfo* host_format_info =
-      decode_dxt1_16bit ? FormatInfo::Get(uint32_t(xenos::TextureFormat::k_1_5_5_5))
+      transcode_dxt1_astc ? FormatInfo::Get(uint32_t(xenos::TextureFormat::k_DXT4_5))
+      : decode_dxt1_16bit ? FormatInfo::Get(uint32_t(xenos::TextureFormat::k_1_5_5_5))
       : decode_dxt     ? FormatInfo::Get(uint32_t(xenos::TextureFormat::k_8_8_8_8))
       : base_format == xenos::TextureFormat::k_DXT3A
           ? FormatInfo::Get(uint32_t(xenos::TextureFormat::k_DXT2_3))
@@ -6244,6 +6298,13 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
                                                           destination + destination_offset,
                                                           source_block, destination_pitch);
               }
+            } else if (transcode_dxt1_astc) {
+              const size_t destination_offset =
+                  host_slice_offset +
+                  size_t(block_y * host_extent.block_pitch_h + block_x) * host_bytes_per_block;
+              uint8_t bc1[8];
+              texture_conversion::CopySwapBlock(info.endianness, bc1, source_block, sizeof(bc1));
+              astc::TranscodeBc1BlockToAstc4x4(bc1, destination + destination_offset);
             } else if (base_format == xenos::TextureFormat::k_DXT3A) {
               const size_t destination_offset =
                   host_slice_offset +
@@ -7340,6 +7401,31 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
               }
             }
             last_present_tick = now;
+            // Texture formats captured (about every 30 s at 30 FPS): how much of
+            // the streamed texture data is DXT1 / DXT3 / DXT5, and in what form
+            // it is stored on this GPU (dxt1=astc means ASTC 4x4).
+            static uint32_t format_report_presents = 0;
+            if (++format_report_presents >= 900) {
+              format_report_presents = 0;
+              uint64_t counts[4], bytes[4];
+              for (size_t i = 0; i < 4; ++i) {
+                counts[i] = g_texture_format_stats.count[i].exchange(0, std::memory_order_relaxed);
+                bytes[i] = g_texture_format_stats.bytes[i].exchange(0, std::memory_order_relaxed);
+              }
+              if (counts[0] + counts[1] + counts[2] + counts[3]) {
+                REXLOG_WARN(
+                    "gta4-texture-formats: dxt1={}/{:.1f}MB dxt3={}/{:.1f}MB dxt5={}/{:.1f}MB "
+                    "other={}/{:.1f}MB (captures/host MB, last ~30 s) dxt1-storage={}",
+                    counts[0], double(bytes[0]) / 1048576.0, counts[1],
+                    double(bytes[1]) / 1048576.0, counts[2], double(bytes[2]) / 1048576.0,
+                    counts[3], double(bytes[3]) / 1048576.0,
+                    g_transcode_dxt1_to_astc.load(std::memory_order_relaxed) ? "astc"
+                    : g_decode_dxt1_to_a1r5g5b5.load(std::memory_order_relaxed)
+                        ? "a1r5g5b5"
+                    : g_decode_dxt_textures.load(std::memory_order_relaxed) ? "rgba8"
+                                                                             : "bc1");
+              }
+            }
           }
           MarkFrameTimeline(present.submitted_frame, kTimelineWorkerHandoff);
           SwapAssemblyFrame();
