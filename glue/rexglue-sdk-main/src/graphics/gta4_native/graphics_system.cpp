@@ -286,6 +286,10 @@ REXCVAR_DEFINE_UINT32(gta4_native_texture_create_budget_ms, 0, "GTA IV/Graphics/
 REXCVAR_DEFINE_BOOL(gta4_native_gpu_dxt1_astc, true, "GTA IV/Graphics/Native Renderer",
                     "With gta4_native_gpu_detile and DXT1-as-ASTC: rewrite DXT1 blocks as ASTC in "
                     "the GPU detile shader instead of on the capturing title thread");
+REXCVAR_DEFINE_BOOL(gta4_native_gpu_dxt_decode, true, "GTA IV/Graphics/Native Renderer",
+                    "With gta4_native_gpu_detile on GPUs without BC sampling: decode DXT3/DXT5 "
+                    "textures to RGBA8 in the GPU detile shader instead of on the capturing "
+                    "title thread");
 REXCVAR_DEFINE_BOOL(gta4_native_gpu_detile_validate, false, "GTA IV/Diagnostics",
                     "Also convert GPU-detiled textures on the CPU and compare the results once "
                     "the frame has completed");
@@ -3033,6 +3037,14 @@ std::atomic<bool> g_decode_dxt1_to_a1r5g5b5{false};
 // priority over A1R5G5B5. Set only if the device enabled ASTC LDR, the format
 // is sampleable and the transcoder passed its self-test.
 std::atomic<bool> g_transcode_dxt1_to_astc{false};
+// GPU block conversions in texture_detile_cs.glsl: [0] DXT1 -> ASTC, [1] DXT2-5
+// -> R8G8B8A8. The first kGpuConversionChecks textures of each kind per session
+// are also converted on the CPU and compared once their frame has completed; a
+// mismatch turns that kind off (CPU conversion) for the rest of the session.
+constexpr uint32_t kGpuConversionChecks = 32;
+std::array<std::atomic<uint32_t>, 2> g_gpu_conversion_checks_started{};
+std::array<std::atomic<uint32_t>, 2> g_gpu_conversion_checks_passed{};
+std::array<std::atomic<bool>, 2> g_gpu_conversion_failed{};
 
 // Texture images created for guest data per format family since the last
 // report (DXT1, DXT2/3, DXT4/5, everything else), with the GPU memory they
@@ -6142,17 +6154,36 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
   // the shader also does (flag bit 13), so the title thread only copies the
   // raw bytes; on Mali it was most of the area-entry texture stall.
   const bool gpu_astc = transcode_dxt1_astc && REXCVAR_GET(gta4_native_gpu_dxt1_astc) &&
+                        !g_gpu_conversion_failed[0].load(std::memory_order_relaxed) &&
                         guest_bytes_per_block == 8 && host_bytes_per_block == 16;
+  // DXT2/3 and DXT4/5 decoded to RGBA8 (16-byte blocks in, 4x4 pixels out),
+  // flag bits 14-15.
+  const bool gpu_dxt_decode =
+      decode_dxt && !decode_dxt1_16bit &&
+      (base_format == xenos::TextureFormat::k_DXT2_3 ||
+       base_format == xenos::TextureFormat::k_DXT4_5) &&
+      REXCVAR_GET(gta4_native_gpu_dxt_decode) &&
+      !g_gpu_conversion_failed[1].load(std::memory_order_relaxed) &&
+      guest_bytes_per_block == 16 && host_bytes_per_block == 4;
   const bool gpu_detile =
       !t_force_cpu_texture_detile && REXCVAR_GET(gta4_native_gpu_detile) &&
       texture_detile_available_.load(std::memory_order_acquire) && !vector_font_candidate &&
       base_format != xenos::TextureFormat::k_CTX1 && base_format != xenos::TextureFormat::k_DXN &&
       base_format != xenos::TextureFormat::k_DXT5A &&
       base_format != xenos::TextureFormat::k_DXT3A &&
-      (gpu_astc || (!IsDecodedDxtFormat(base_format) &&
+      (gpu_astc || gpu_dxt_decode || (!IsDecodedDxtFormat(base_format) &&
                     guest_bytes_per_block == host_bytes_per_block && host_bytes_per_block >= 4 &&
                     host_bytes_per_block <= 16));
-  const bool cpu_convert = !gpu_detile || REXCVAR_GET(gta4_native_gpu_detile_validate);
+  // Self-check of the GPU block conversions (g_gpu_conversion_*).
+  const int gpu_conversion_kind = gpu_astc ? 0 : gpu_dxt_decode ? 1 : -1;
+  const bool gpu_conversion_check =
+      gpu_detile && gpu_conversion_kind >= 0 &&
+      g_gpu_conversion_checks_started[gpu_conversion_kind].load(std::memory_order_relaxed) <
+          kGpuConversionChecks &&
+      g_gpu_conversion_checks_started[gpu_conversion_kind].fetch_add(
+          1, std::memory_order_relaxed) < kGpuConversionChecks;
+  const bool cpu_convert =
+      !gpu_detile || gpu_conversion_check || REXCVAR_GET(gta4_native_gpu_detile_validate);
   std::vector<uint8_t> raw_payload;
   std::vector<NativeTextureResource::DetileJob> detile_jobs;
   size_t converted_size = 0;
@@ -6273,7 +6304,10 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
           job.pitch_v = guest_extent.block_pitch_v;
           job.flags = (info.is_tiled ? 1u : 0u) | (is_3d ? 2u : 0u) |
                       ((uint32_t(info.endianness) & 3u) << 4) | (guest_bytes_per_block_log2 << 8) |
-                      (gpu_astc ? 1u << 13 : 0u);
+                      (gpu_astc ? 1u << 13 : 0u) |
+                      (gpu_dxt_decode
+                           ? (base_format == xenos::TextureFormat::k_DXT2_3 ? 1u : 2u) << 14
+                           : 0u);
           job.packed_x = packed_offset_x;
           job.packed_y = packed_offset_y;
           job.destination_pitch = host_extent.block_pitch_h;
@@ -17082,6 +17116,23 @@ void Gta4NativeGraphicsSystem::CheckTextureDetileValidations(VkBuffer reused_buf
     const size_t size = std::min(reference.size(), it->texture->converted_payload_size);
     const bool equal = !std::memcmp(reference.data(), it->mapping, size);
     const uint64_t count = ++checked;
+    // GPU block conversion self-check: which kind this texture used.
+    const uint32_t job_flags =
+        it->texture->detile_jobs.empty() ? 0u : it->texture->detile_jobs.front().flags;
+    const int kind = (job_flags & (1u << 13)) ? 0 : ((job_flags >> 14) & 3u) ? 1 : -1;
+    static constexpr const char* kKindNames[2] = {"DXT1->ASTC", "DXT3/DXT5 decode"};
+    if (kind >= 0) {
+      if (!equal) {
+        if (!g_gpu_conversion_failed[kind].exchange(true)) {
+          REXLOG_WARN("gta4-native-detile: GPU {} self-check FAILED; converting on the CPU for "
+                      "the rest of this session",
+                      kKindNames[kind]);
+        }
+      } else if (g_gpu_conversion_checks_passed[kind].fetch_add(1) + 1 == kGpuConversionChecks) {
+        REXLOG_WARN("gta4-native-detile: GPU {} self-check passed ({} textures)", kKindNames[kind],
+                    kGpuConversionChecks);
+      }
+    }
     if (!equal) {
       const uint64_t bad = ++mismatched;
       size_t first = 0;

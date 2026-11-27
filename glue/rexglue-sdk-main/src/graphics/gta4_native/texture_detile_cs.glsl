@@ -12,6 +12,10 @@
 // Flag bit 13: the source blocks are DXT1 (8 bytes) and each is rewritten as
 // one 16-byte ASTC 4x4 block (native_astc_transcode.h, for GPUs without BC
 // sampling): the destination blocks are 16 bytes.
+// Flag bits 14-15 (1 = DXT2/3, 2 = DXT4/5): the 16-byte source blocks are
+// decoded to R8G8B8A8 (texture_conversion::ConvertTexelDXT*ToR8G8B8A8, for
+// GPUs without BC sampling); destination_pitch/slice count pixels and each
+// invocation writes its block's 4x4 pixels.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -216,6 +220,45 @@ uvec4 TranscodeBc1ToAstc(uint w0, uint w1) {
   return block;
 }
 
+// ---- DXT2/3, DXT4/5 -> R8G8B8A8: the same bytes as texture_conversion ----
+uint PackRgba(uvec3 rgb, uint a) { return rgb.r | (rgb.g << 8) | (rgb.b << 16) | (a << 24); }
+
+// Four-color BC1 palette (DXT2-5 never use the three-color mode), alpha 255.
+void Bc1Palette4(uint w0, out uint palette[4]) {
+  uvec3 e0 = Expand565(w0 & 0xFFFFu), e1 = Expand565(w0 >> 16);
+  palette[0] = PackRgba(e0, 255u);
+  palette[1] = PackRgba(e1, 255u);
+  palette[2] = PackRgba((2u * e0 + e1 + 1u) / 3u, 255u);
+  palette[3] = PackRgba((e0 + 2u * e1 + 1u) / 3u, 255u);
+}
+
+uint Bc4Value(uint a0, uint a1, uint selector) {
+  if (selector == 0u) return a0;
+  if (selector == 1u) return a1;
+  if (a0 > a1) return ((8u - selector) * a0 + (selector - 1u) * a1) / 7u;
+  if (selector == 6u) return 0u;
+  if (selector == 7u) return 255u;
+  return ((6u - selector) * a0 + (selector - 1u) * a1) / 5u;
+}
+
+// s0..s3: the block's little-endian words; returns pixel p's RGBA8 word.
+uint DecodeDxtPixel(uint mode, uint s0, uint s1, uint s2, uint s3, uint palette[4], uint p) {
+  uint color = palette[(s3 >> (2u * p)) & 3u] & 0x00FFFFFFu;
+  uint alpha;
+  if (mode == 1u) {
+    alpha = ((p < 8u ? s0 >> (4u * p) : s1 >> (4u * (p - 8u))) & 15u) * 17u;
+  } else {
+    uint selectors_low = (s0 >> 16) | (s1 << 16);  // selector bits 0-31
+    uint selectors_high = s1 >> 16;                // selector bits 32-47
+    uint bit = 3u * p;
+    uint selector = bit <= 29u   ? (selectors_low >> bit) & 7u
+                    : bit >= 32u ? (selectors_high >> (bit - 32u)) & 7u
+                                 : ((selectors_low >> 30) | (selectors_high << 2)) & 7u;
+    alpha = Bc4Value(s0 & 0xFFu, (s0 >> 8) & 0xFFu, selector);
+  }
+  return color | (alpha << 24);
+}
+
 void main() {
   uvec3 id = gl_GlobalInvocationID;
   if (id.x >= job.block_width || id.y >= job.block_height || id.z >= job.depth) return;
@@ -240,6 +283,19 @@ void main() {
   DestinationWords destination = DestinationWords(job.destination);
   uint s = uint(source_offset) >> 2;
   uint d = destination_offset >> 2;
+  uint decode_mode = (job.flags >> 14) & 3u;
+  if (decode_mode != 0u) {
+    uint s0 = Swap(source.words[s], endian), s1 = Swap(source.words[s + 1u], endian);
+    uint s2 = Swap(source.words[s + 2u], endian), s3 = Swap(source.words[s + 3u], endian);
+    uint palette[4];
+    Bc1Palette4(s2, palette);
+    uint pixel = id.z * job.destination_slice + id.y * 4u * job.destination_pitch + id.x * 4u;
+    for (uint p = 0u; p < 16u; ++p) {
+      destination.words[pixel + (p >> 2) * job.destination_pitch + (p & 3u)] =
+          DecodeDxtPixel(decode_mode, s0, s1, s2, s3, palette, p);
+    }
+    return;
+  }
   if (astc) {
     uvec4 block = TranscodeBc1ToAstc(Swap(source.words[s], endian), Swap(source.words[s + 1u], endian));
     destination.words[d] = block.x;
