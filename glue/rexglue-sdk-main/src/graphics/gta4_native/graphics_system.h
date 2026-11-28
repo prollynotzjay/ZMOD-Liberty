@@ -1487,6 +1487,9 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     }
   };
 
+  // True when a sun shadow map draw, clear or resolve is left out of this
+  // frame's capture (gta4_native_shadow_interval > 1). command_capture_mutex_.
+  bool SkipShadowCapture(const void* command, size_t command_size);
   bool ValidateAndCopyCommand(const void* command, size_t command_size,
                               NativeCommand& native_command);
   void TraceNativeRendererEvent(std::string_view point, std::string_view details = {});
@@ -2234,6 +2237,13 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::mutex command_capture_mutex_;
   // State commands absorbed since the last queued command (command_capture_mutex_).
   std::vector<uint8_t> producer_pending_state_;
+  // Shadow interval skip (command_capture_mutex_): presents captured, the
+  // shadow map's depth surface, and the constant dirty bits of the draws and
+  // clears left out, merged into the next captured one of the same device.
+  uint64_t producer_shadow_frame_ = 0;
+  uint32_t producer_shadow_depth_handle_ = 0;
+  uint32_t producer_skipped_dirty_device_ = 0;
+  NativeDirtyWords producer_skipped_dirty_{};
   std::mutex device_snapshot_mutex_;
   std::unordered_map<uint32_t, std::shared_ptr<const std::vector<uint8_t>>> last_device_snapshots_;
   std::unordered_set<uint32_t> initialized_constant_capture_devices_;

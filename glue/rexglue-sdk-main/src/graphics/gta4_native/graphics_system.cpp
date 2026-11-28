@@ -769,6 +769,7 @@ std::atomic<uint64_t> g_repeated_clears_skipped{0};
 std::atomic<uint64_t> g_water_reflections_skipped{0};
 std::atomic<uint64_t> g_water_reflection_draws_culled{0};
 std::atomic<uint64_t> g_shadow_draws_culled{0};
+std::atomic<uint64_t> g_shadow_commands_skipped{0};
 
 std::atomic<uint64_t> g_lazy_resolves_skipped{0};
 // Surface materializations by trigger (draw, clear, resolve clear, other) and
@@ -4243,6 +4244,10 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
       CoalesceStateCommand(title_command, title_command_size)) {
     return true;
   }
+  if (!phone_envelope && !tv_envelope && !fire_envelope && !profile_transport &&
+      SkipShadowCapture(title_command, title_command_size)) {
+    return true;
+  }
   auto native_command_owner = native_command_pool_.Make();
   NativeCommand& native_command = *native_command_owner;
   if (!ValidateAndCopyCommand(title_command, title_command_size, native_command)) {
@@ -4693,6 +4698,61 @@ Gta4NativeGraphicsSystem::DecodeFixedFunctionState(std::span<const uint8_t> devi
       LoadGuestWord(device_snapshot, kPackedWindowOffset));
   state.scissor = packed_scissor.rectangle;
   return state;
+}
+
+bool Gta4NativeGraphicsSystem::SkipShadowCapture(const void* command, size_t command_size) {
+  const uint32_t interval = REXCVAR_GET(gta4_native_shadow_interval);
+  if (interval < 2 || command_size < sizeof(CommandHeader)) return false;
+  CommandHeader header;
+  std::memcpy(&header, command, sizeof(header));
+  if (header.type == CommandType::kPresent) {
+    ++producer_shadow_frame_;
+    return false;
+  }
+  const bool draw = header.type == CommandType::kDrawPrimitive ||
+                    header.type == CommandType::kDrawPrimitiveUp ||
+                    header.type == CommandType::kDrawIndexedPrimitive;
+  const bool skip_frame = producer_shadow_frame_ % interval != 0;
+  if (header.type == CommandType::kResolve) {
+    if (!skip_frame || !producer_shadow_depth_handle_ || command_size != sizeof(ResolveCommand))
+      return false;
+    const auto& resolve = *static_cast<const ResolveCommand*>(command);
+    // The shadow texture keeps the last rendered frame's map.
+    return resolve.source.handle == producer_shadow_depth_handle_;
+  }
+  if ((!draw && header.type != CommandType::kClear) || command_size != CommandSize(header.type))
+    return false;
+  const uint32_t device = CommandDevice(header.type, command);
+  const uint8_t* device_memory = device ? memory_->TranslateVirtual<const uint8_t*>(device) : nullptr;
+  if (!device_memory) return false;
+  const std::span<const uint8_t> device_state(device_memory, kGuestDeviceSize);
+  // The sun shadow map is the only depth-only target that is square and 512
+  // or larger (1280x1280 at the stock size); reflections are smaller.
+  if (LoadGuestWord(device_state, kRenderTargetOffset)) return false;
+  const uint32_t depth_handle = LoadGuestWord(device_state, kDepthStencilOffset);
+  if (!depth_handle) return false;
+  if (draw) {
+    if (depth_handle != producer_shadow_depth_handle_) {
+      const SurfaceDescriptor depth = CaptureSurfaceDescriptor(depth_handle);
+      if (depth.width < 512 || depth.width != depth.height) return false;
+      producer_shadow_depth_handle_ = depth_handle;
+    }
+  } else if (depth_handle != producer_shadow_depth_handle_) {
+    return false;
+  }
+  if (!skip_frame) return false;
+  // State set before this command stays in producer_pending_state_ and goes
+  // with the next captured one; only the constant dirty bits need carrying.
+  if (const NativeDirtyState* dirty_state = CommandDirtyState(header.type, command)) {
+    if (producer_skipped_dirty_device_ != device) {
+      if (producer_skipped_dirty_device_) return false;  // keep one device's bits
+      producer_skipped_dirty_device_ = device;
+    }
+    for (size_t word = 0; word < producer_skipped_dirty_.size(); ++word)
+      producer_skipped_dirty_[word] |= dirty_state->words[word];
+  }
+  g_shadow_commands_skipped.fetch_add(1, std::memory_order_relaxed);
+  return true;
 }
 
 bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_t command_size,
@@ -5159,7 +5219,9 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
     const bool capture_full_snapshot = state_transport == "snapshot" || compare_transport ||
                                        diagnostic_snapshot ||
                                        REXCVAR_GET(gta4_validate_native_dirty_snapshots);
-    const bool state_reported_clean = !dirty_state || !dirty_state->Any();
+    // Bits carried from skipped shadow draws (SkipShadowCapture) count too.
+    const bool state_reported_clean = (!dirty_state || !dirty_state->Any()) &&
+                                      producer_skipped_dirty_device_ != device;
 
     std::shared_ptr<const std::vector<uint8_t>> snapshot;
     if (capture_full_snapshot) {
@@ -5195,6 +5257,14 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       NativeDirtyWords dirty_words{};
       if (dirty_state) {
         dirty_words = dirty_state->words;
+      }
+      // Constants changed before shadow draws that were left out still have to
+      // reach the renderer: their dirty bits ride on this command.
+      if (producer_skipped_dirty_device_ == device) {
+        for (size_t word = 0; word < dirty_words.size(); ++word)
+          dirty_words[word] |= producer_skipped_dirty_[word];
+        producer_skipped_dirty_device_ = 0;
+        producer_skipped_dirty_ = {};
       }
       // The layout is constexpr: validate it once. The delta and its scratch
       // are producer members (command_capture_mutex_), reused across draws so
@@ -7670,7 +7740,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
               }
               __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
                                   "skips/frame: invisible-draws=%.1f repeated-clears=%.1f "
-                                  "water-reflection=%.2f water-culled=%.1f shadow-culled=%.1f "
+                                  "water-reflection=%.2f water-culled=%.1f shadow-culled=%.1f shadow-skipped=%.1f "
                                   "lazy-resolves=%.1f "
                                   "kept-state=%.1f "
                                   "resolve-swaps=%.1f/%.1f present-from-surface=%.2f "
@@ -7681,6 +7751,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                                   g_water_reflections_skipped.exchange(0) / 120.0,
                                   g_water_reflection_draws_culled.exchange(0) / 120.0,
                                   g_shadow_draws_culled.exchange(0) / 120.0,
+                                  g_shadow_commands_skipped.exchange(0) / 120.0,
 
                                   g_lazy_resolves_skipped.exchange(0) / 120.0,
                                   g_draw_state_kept.exchange(0) / 120.0,
@@ -32178,7 +32249,9 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   // The shadow pass is about half of the draws at the bridge; on skipped
   // frames its draws, clears and resolves are dropped like a reflection's.
   const uint32_t shadow_interval = diagnostic_frame ? 1u : REXCVAR_GET(gta4_native_shadow_interval);
-  const bool skip_shadows = shadow_interval > 1 && submitted_frame % shadow_interval != 0;
+  // Every Nth frame is done at capture (SkipShadowCapture): the skipped
+  // frames' shadow commands never reach this queue.
+  const bool skip_shadows = false;
   const bool shadows_off = shadow_interval == 0;
   // The pass tag (kRetailWarpShadow) reaches the renderer only while the
   // profiler is on. Outside it the shadow pass is recognized by its target:
