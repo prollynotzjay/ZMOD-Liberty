@@ -49,6 +49,12 @@ turned off without a rebuild, and a Debug Log run before and after.
   risk). `BindCommonDrawState` 12% (5.7% self, plus hashing).
 - [ ] **7. Fewer Mali driver calls** (saves ~0.5-1 ms of 3.6 ms). Mostly follows
   from 5 and 6.
+- [ ] **8. Record the shadow pass on a second core** (saves maybe ~4-5 ms of
+  the recorder's 20 ms, large effort). Recording is single-threaded today
+  (`secondary_command_pool_` is only the double-buffered primary pool). The
+  shadow pass is self-contained (its own depth-only target), so it could be
+  recorded into a secondary command buffer on another big core, from a
+  snapshot of the state at its start, while the main recorder does the rest.
 
 Expected total: game render thread ~23 → ~17 ms, recorder ~20 → ~14 ms
 (including shadows every 2nd frame). Then:
@@ -84,3 +90,12 @@ Expected total: game render thread ~23 → ~17 ms, recorder ~20 → ~14 ms
 - [ ] PGO `use` build with both recordings; compare 1% lows with the normal build
   on the same route.
 - [ ] CPU boost = Maximum on the same route: are the long recorder frames rarer?
+
+## Audio thread (checked 2026-11-28; not a bottleneck)
+
+The game thread that spends ~40% in three functions is the audio engine
+(XMA decoding and mixing), busy ~48% of one core. `sub_829321A0` is per-voice
+float DSP, `sub_82199BC8` vector mixing (already SIMD through simde/NEON),
+`sub_82935BD0` integer buffer work. XMA hardware register emulation
+(`MMIOHandler::CheckStore`, `XmaDecoder::WriteRegister`) is ~7.5% of it. It
+does not limit the frame rate; leave it unless density raises it near 100%.
