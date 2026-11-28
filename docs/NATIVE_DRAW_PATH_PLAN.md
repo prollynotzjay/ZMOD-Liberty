@@ -59,20 +59,102 @@ with room to spare, 60 FPS in most places (see section 6).
 
 ## 3. What must be known first (research, no builds)
 
-- [ ] **R1. Name every function on the path** from `sub_821BB6D8` to
-  `sub_82A3E348`: its arguments (geometry, shader or effect, material, matrix,
-  bucket), its callers, and how often it runs per frame. Use the generated
-  code, the existing hook comments and the profile.
-- [ ] **R2. Find RAGE's object layouts** at level B: the geometry object (vertex
-  buffer, index buffer, declaration, primitive type and counts), the shader or
-  effect object (which Xbox shader pair, which pass), and where its constants
-  and textures come from at draw time.
-- [ ] **R3. Find what is still set through the Xbox device at level B**: render
-  state, samplers, render targets, viewport, clip planes. Those keep their D3D
-  hooks; only per-draw work moves.
-- [ ] **R4. Decide the first slice.** Most likely shadow casters (phase 21:
-  depth-only, simple shaders, ~1,100 draws, ~7 ms of game render thread time,
-  measured), then opaque static scenery in the G-buffer pass.
+Done 2026-11-28 from the generated code (`gta4-recomp/generated`), the hook
+comments and the run12 profile. Names are descriptive (RAGE's usual
+structure), not symbols. Offsets are from the code; anything marked (?) was
+not confirmed.
+
+### R1. The functions on the path
+
+| Function | Role | Arguments | Notes |
+|---|---|---|---|
+| `sub_821BB2D0` | Run one deferred draw list | list, offset, end token | 99% of the thread (incl.) |
+| `sub_821BB6D8` | Execute of the main entity draw command (vtable `82001070`) | r3 = the command | Builds the world matrix, then calls the drawable through its vtable. 43% incl.; ~225 commands a frame in the shadow pass |
+| `sub_828C4078` | Returns the **override shader** (global `0x831C2F54`) | — | Non-null when a pass forces one shader on everything |
+| `sub_828D41A8` | Drawable draw, normal path (drawable vtable slot 8) | r3 drawable, r4 matrix, r5 bucket, r7 LOD, r8 visibility mask (?) | Sets the matrix, loops the LOD's models, calls `sub_828C4338` per model. 27% |
+| `sub_828CC1A0` | Drawable draw, **override path** (slot 11) | r3 drawable, r4 matrix, r5 LOD, r6 bucket (-1 = all), r7 visibility mask | Sets the matrix, loops models and geometries, filters by the material's bucket, and draws geometry only: **no per-material shader binding**. 14% |
+| `sub_828D4268` | Drawable draw with its own transform | | Hooked for temporal data |
+| `sub_828C4578` | Skinned submodel draw | | Hooked for temporal data |
+| `sub_828BD250` | Set world matrix | r3 matrix state (global `0x831C2200`), r4 matrix | Copies it, builds world·view, world·view·proj and one more product (`sub_828BD1D8`, three 4x4 multiplies), then uploads |
+| `sub_828BCFA8` | Upload the matrices | r3 matrix state | `sub_82A42168` = SetVertexShaderConstantF(c0, 16 registers) from state+128; also SetPixelShaderConstantF (`sub_82A42250`) when the flag at `0x82B09D08` is set |
+| `sub_828C4338` | Model draw, normal path | r3 model, r4 matrix, r5 bucket, r6 LOD | Bounds test (`sub_828BD478`), then per geometry `sub_828C6620` |
+| `sub_828C6620` | Material draw: all passes of one shader on one geometry | r3 shader, r4 model, r5 geometry index | `sub_828C6568` begin (picks the technique, returns the pass count), per pass `sub_828C8F38` bind, `sub_828C42F0` draw, `sub_827BAEE0` end |
+| `sub_828C8F38` | Bind one pass | r3 pass | Render states (`sub_828E02E8` SetRenderState per pair), vertex program and constants (`sub_828C8DB0`), pixel program, textures and constants (`sub_828C8E80`) |
+| `sub_828C42F0` | Draw geometry i of a model | r3 model, r4 index | model+4 is the geometry array; tail-calls geometry vtable slot 2 |
+| `sub_828E7000` | Geometry draw (vtable slot 2) | r3 geometry | Picks vertex and index buffer (double-buffered when +72 is set), optional second stream (+68), calls `sub_828BFC00` |
+| `sub_828BFC00` | Indexed draw | r3 primitive type, r4 declaration, r5 vertex buffer, r6 index buffer, r7 index count | SetVertexDeclaration (`sub_82A42930`, cached), SetIndices (`sub_82A3B7B0`), SetStreamSource(0) (`sub_82A3B690`), DrawIndexedPrimitive (`sub_82A3E348`) |
+
+The table in `unleashed-rendering-study/05-hook-coverage-audit.md` labels
+`sub_82A3B690` as SetRenderTarget and `sub_82A3B7B0` as SetDepthStencilSurface.
+The call site shows they are SetStreamSource and SetIndices.
+
+### R2. Object layouts
+
+- **Entity draw command** (vtable `82001070`): +16 rotation quaternion
+  (normalised in place), +32 position, +48 u16 model-info index (table at
+  `0x82B3A1A0`; entry +8 → +180, or entry +12 → +0, is the drawable), +50 and
+  +51 u8 fade values, +52 u8 (set through `sub_8235CF60`, reset after), +53 u8
+  bucket, +54 low 2 bits flags.
+- **Drawable**: +8 shader group (+8 = shader array); LOD model lists at
+  +(12+LOD)·4 and +(16+LOD)·4 (two paths read different bases (?)); a model
+  list is a pointer array at +0 with a u16 count at +4.
+- **Model**: +4 geometry pointer array, +12 bounds, +16 u16 shader index per
+  geometry, +26 u16 geometry count.
+- **Shader (material)**: +9 u8 draw bucket, +11 u8 flag; +24 techniques
+  (16 bytes each, pass count at +12), +64 technique selection table.
+- **Pass**: +0 vertex program index, +12 pixel program index (12 bytes per
+  program), +24 render-state pairs, +28 u16 pair count.
+- **Geometry**: +4 declaration, +12/+16 vertex buffers, +28/+32 index buffers
+  (pair chosen by the double-buffer index from `0x831C6214` when +72 is set),
+  +44 index count, +54 u16 primitive type (table at `0x82B0B4F4`), +64/+68
+  instanced declaration and second stream.
+- **Vertex buffer object**: +12 the D3D buffer, +28 stride. **Index buffer
+  object**: +4 count, +12 the D3D buffer. The device pointer is at
+  `0x831C22A4`.
+- **Matrix state** (`0x831C2200`): +0 world, +128..+383 the 16 registers
+  uploaded to c0-c15 (world, world·view, world·view·proj, one more), +384 view,
+  +448 projection, +576 a third matrix (?).
+
+### R3. What stays on the Xbox device path
+
+Set once per list or pass by the phase's setup commands (vtables `8200101C`,
+`82001054`, `82001038` and others in the census): render target and depth
+surface, viewport, scissor, clears and resolves, the override shader's own
+bind (its programs, render states and constants such as the light's
+view·projection). Those keep their current hooks and capture; they are a few
+dozen commands a frame. Only the per-geometry work moves: the world-matrix
+upload (c0-c15), declaration, streams, indices and the draw.
+
+### R4. The first slice: rigid shadow casters on the override path
+
+In the shadow pass the game forces one override shader on everything, so the
+rigid casters go through `sub_828CC1A0`, which binds **no material at all** per
+geometry. Per draw only the matrices and the geometry change. That makes it
+the simplest possible native slice:
+
+1. Hook `sub_828CC1A0`. When the override shader is set and the phase is the
+   shadow pass, run its loop natively (LOD, visibility mask, bucket filter).
+2. Per geometry, do the matrix math natively (the three multiplies of
+   `sub_828BD1D8`) and push one compact command: c0-c15 (256 bytes), the
+   declaration, the vertex and index buffer handles, primitive type and index
+   count. No device snapshot, no D3D runtime, no translated RAGE code.
+3. The recorder draws it with the pipeline already bound by the override
+   shader's pass (its translated programs, unchanged), writing c0-c15 into its
+   constant state first. Same shaders and constants as today, so the image
+   should match exactly.
+4. Anything unusual takes the old path: double-buffered or instanced
+   geometry (+72, +68), a non-shadow override shader, skinned casters (other
+   command classes such as `820010A8`).
+
+Expected: the shadow pass on the game render thread from ~7 ms to ~2 ms
+(about 0.5 µs instead of ~6 µs per draw), and a cheaper recorder path for
+these draws. Check on the PC by rendering the shadow map both ways in one
+frame and comparing the depth values (T3).
+
+Open questions for implementation: confirm vtable slots 8 and 11 against the
+drawable vtable; confirm the shadow pass is the only user of the override
+path; check whether casters need alpha testing (foliage) under the override
+shader; what `+512` (the fourth matrix) is used for.
 
 ## 4. Testing on the PC instead of the phone
 
