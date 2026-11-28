@@ -638,6 +638,17 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_frame_limit"},
                     new String[] {"Default", "30 FPS", "40 FPS", "60 FPS", "Unlocked"},
                     new String[] {"30", "40", "60", "0"}),
+            new GraphicsSetting("Skip intro",
+                    "Skip the legal and logo screens at startup",
+                    new String[] {"gta4_skip_intro"},
+                    new String[] {"Default", "Off", "On"},
+                    new String[] {"false", "true"}),
+            new GraphicsSetting("Quick throw",
+                    "Controller: while aiming, press this button to throw a grenade or molotov "
+                            + "and swap back to your gun. Hold it longer for a stronger throw",
+                    new String[] {"gta4_quick_throw"},
+                    new String[] {"Default", "Off", "D-pad down", "D-pad up", "LB", "RB"},
+                    new String[] {"off", "dpad_down", "dpad_up", "lb", "rb"}),
             new GraphicsSetting("Performance report",
                     "Logs what slowed down long frames, at a small CPU cost. Play (Debug Log) "
                             + "always turns it on",

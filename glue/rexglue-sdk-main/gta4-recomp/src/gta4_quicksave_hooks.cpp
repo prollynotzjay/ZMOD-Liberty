@@ -1,4 +1,5 @@
 #include "gta4_quicksave_hooks.h"
+#include "gta4_quick_throw.h"
 #include "input/context_touch_activity.h"
 #include "gta4_quicksave_policy.h"
 #include "gta4_phone_quicksave_profiles.h"
@@ -124,7 +125,17 @@ std::array natives = {NativeEntry{"GET_PLAYER_ID"},
                       NativeEntry{"IS_NETWORK_GAME_RUNNING"},
                       NativeEntry{"NETWORK_IS_SESSION_STARTED"},
                       NativeEntry{"IS_WANTED_LEVEL_GREATER"},
-                      NativeEntry{"PRINT_HELP"}};
+                      NativeEntry{"PRINT_HELP"},
+                      // gta4_quick_throw.cpp
+                      NativeEntry{"GET_CURRENT_CHAR_WEAPON"},
+                      NativeEntry{"SET_CURRENT_CHAR_WEAPON"},
+                      NativeEntry{"GET_AMMO_IN_CHAR_WEAPON"},
+                      NativeEntry{"HAS_CHAR_GOT_WEAPON"},
+                      NativeEntry{"IS_PAUSE_MENU_ACTIVE"},
+                      NativeEntry{"IS_CHAR_ON_FOOT"},
+                      NativeEntry{"IS_CHAR_IN_ANY_CAR"},
+                      NativeEntry{"IS_CHAR_GETTING_IN_TO_A_CAR"},
+                      NativeEntry{"IS_PED_IN_COVER"}};
 uint32_t NativeAddress(std::string_view name) {
   std::lock_guard lock(native_mutex);
   for (const auto& n : natives)
@@ -491,6 +502,16 @@ struct LoadFrame {
 thread_local LoadFrame* loading = nullptr;
 }  // namespace
 
+std::optional<uint32_t> InvokeNative(PPCContext& parent, uint8_t* base, std::string_view name,
+                                     std::initializer_list<uint32_t> values,
+                                     int output_argument) {
+  return Invoke(parent, base, name, values, output_argument);
+}
+uint32_t CurrentPlayerIndex(uint8_t* base) {
+  const Session session = CurrentSession(base);
+  return session.player < 4 ? session.player : UINT32_MAX;
+}
+
 void ObserveNativeRegistration(PPCContext& context, uint8_t* base) {
   const auto name = String(base, context.r3.u32);
   if (name.empty())
@@ -638,8 +659,10 @@ extern "C" void sub_82846780(PPCContext& ctx, uint8_t* base) {
 extern "C" void sub_825E87C8(PPCContext& ctx, uint8_t* base) {
   __imp__sub_825E87C8(ctx, base);
   gta4::quicksave::Poll(ctx, base);
+  gta4::quick_throw::Poll(ctx, base);
 }
 extern "C" void sub_82243260(PPCContext& ctx, uint8_t* base) {
   __imp__sub_82243260(ctx, base);
   gta4::quicksave::Poll(ctx, base);
+  gta4::quick_throw::Poll(ctx, base);
 }
