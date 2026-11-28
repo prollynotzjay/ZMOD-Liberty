@@ -149,3 +149,10 @@ float DSP, `sub_82199BC8` vector mixing (already SIMD through simde/NEON),
 `sub_82935BD0` integer buffer work. XMA hardware register emulation
 (`MMIOHandler::CheckStore`, `XmaDecoder::WriteRegister`) is ~7.5% of it. It
 does not limit the frame rate; leave it unless density raises it near 100%.
+
+## Checked, not worth doing
+
+- **Free uploaded buffers from a list** (a reGRANDIV-v2 web-port change).
+  `ReleaseUnusedBufferResources` walks every cached buffer, but only every 120
+  frames (`kNativeBufferCachePollFrames`), and all reclamation together is
+  under 0.1% of the recorder in the run12 profile.
