@@ -648,6 +648,7 @@ tools/rage_fxc_extractor/build/
 docs/*.md
 !docs/BUILDING.md
 !docs/TODO.md
+!docs/NATIVE_DRAW_PATH_PLAN.md
 !docs/MOD_SUPPORT.md
 !docs/DUMPING-en.md
 !docs/FIREBASE_SETUP.md
