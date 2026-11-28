@@ -14,18 +14,28 @@ turned off without a rebuild, and a Debug Log run before and after.
 
 ## Renderer rework: game render thread (do these first)
 
-- [ ] **1. Per-draw resource lookup cache** (saves ~2 ms of 3.1 ms, low risk).
-  `CaptureBufferResource` (8.6% of the thread: map lookup, `weak_ptr::lock`,
-  `memcmp`) and `CaptureTextureResource` (4.8%) run for every draw. Cache the
-  last resource per stream and texture slot by handle and generation. Drop the
-  `Clock::host_tick_count` read in the texture path (0.8%).
+- [x] **1. Per-draw resource lookup cache: already in place** (checked
+  2026-11-28). Buffers and textures both have a two-way per-handle cache
+  (`BufferCaptureSlot`, `TextureCaptureSlot`), and buffers are validated once
+  per frame. The `Clock` read in the texture path runs only with Debug Log
+  timing on. What is left on a cache hit (~1.2 ms) is `weak_ptr::lock` and
+  the per-frame shadow compare: the reference counting that hands each draw
+  its resources, not the lookup. Removing it is the ownership rework (1b).
+- [ ] **1b. Ownership without reference counting** (saves maybe ~1-1.5 ms
+  across both threads, high effort, medium risk). Each draw copies
+  `shared_ptr`s to its buffers and textures, and the recorder releases them
+  on another core, so the counts bounce between cores. Frame-scoped
+  generation handles with a fence-based release would remove it. It touches
+  resource reclamation, so it is days of work.
 - [ ] **2. Fewer locks per command** (saves ~1 ms of 1.5 ms, medium risk).
   `command_capture_mutex_` and `render_mutex_` are taken for every command
   (mutex lock/unlock 6.4%). Submission can come from more than one host
   thread, so batch the locking rather than removing it.
-- [ ] **3. Reuse shader-constant delta memory** (saves ~0.8 ms of 1.2 ms, low
-  risk). `CaptureConstantPayloadDelta` allocates and frees per draw
-  (`operator new`/`free`/`memmove` 3.4%).
+- [ ] **3. Shader-constant delta memory** (saves ~0.3 ms at most). Recycled
+  commands already keep their buffers; the allocation that remains is
+  because the renderer takes over the payload (`Apply(..., consume)`) to keep
+  it as the next constant version. Avoiding it means copying instead, so
+  there is little to win.
 - [ ] **4. Cheaper dirty-state delta and fixed-function hash** (saves ~0.5 ms of
   0.9 ms, low risk). `BuildDirtyStateDeltaUnchecked` 2.3%,
   `HashFixedFunctionState` 1.6%.
