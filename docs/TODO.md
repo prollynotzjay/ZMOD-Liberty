@@ -49,12 +49,62 @@ turned off without a rebuild, and a Debug Log run before and after.
   risk). `BindCommonDrawState` 12% (5.7% self, plus hashing).
 - [ ] **7. Fewer Mali driver calls** (saves ~0.5-1 ms of 3.6 ms). Mostly follows
   from 5 and 6.
-- [ ] **8. Record the shadow pass on a second core** (saves maybe ~4-5 ms of
-  the recorder's 20 ms, large effort). Recording is single-threaded today
-  (`secondary_command_pool_` is only the double-buffered primary pool). The
-  shadow pass is self-contained (its own depth-only target), so it could be
-  recorded into a secondary command buffer on another big core, from a
-  snapshot of the state at its start, while the main recorder does the rest.
+- [ ] **8. Record the shadow pass on a second core** (moves ~5 ms off the
+  recorder's 20 ms; large effort, ~2 weeks and 4-6 phone builds). Plan below.
+
+### Step 8 plan: parallel shadow-pass recording
+
+**When it pays off.** Only once the game render thread is faster than the
+recorder. With shadows on, the game render thread (~25 ms of work) is the
+limit, not the recorder (~20 ms), so this step shows in FPS only after the
+game-render-thread steps (2, 4, 1b, rewrites) bring it under ~20 ms. With
+shadows off it does nothing. Do it after those.
+
+**Today.** `RecordNativeFrame` records the whole frame on one thread:
+`PrepareFrameTextures` walks all commands first (texture uploads), then one
+~5,500-line loop records every command into one primary command buffer with
+dynamic rendering. The per-draw functions write recorder-owned state with no
+locks: `native_draw_state_cache_`, `worker_constant_ring_`,
+`frame_constant_arenas_`, the descriptor backend and pages, `upload_buffer_`,
+the persistent buffer maps, `draw_pipeline_cache_`, `surface_images_by_handle_`,
+and the diagnostic counters.
+
+**0. Measure (1 build).** Log, per frame, the recorder's command ranges by
+retail phase, to confirm the shadow pass (phase 21, ~9 lists, ~1,100 draws)
+is one contiguous range or a few. List what its draws read besides their own
+buffers and constants (alpha-tested textures), and what state it leaves
+behind for the commands after it. Also time the recorder's shadow range
+directly, so the gain is measured rather than estimated.
+
+**1. Recording context (no behaviour change, 1 build).** Move the per-draw
+mutable state into a `RecordContext`: command buffer, constant ring and arena
+slice, descriptor pages, draw-state cache, upload slice, diagnostic counters.
+The main thread uses context 0. Check on the phone that FPS and images are
+unchanged.
+
+**2. Shared caches made safe.** The pipeline cache gets a shared lock (lookups
+are reads; creation is rare after warm-up). The shadow map's surface image and
+the textures the shadow draws sample are resolved on the main thread before
+the worker starts. The worker never touches the surface maps.
+
+**3. The worker.** At frame start, find the shadow range. Snapshot the
+recorder state at its start (`pipeline_state_` and the bound-state trackers).
+A worker thread on another big core records the range into its own command
+buffer, either a secondary buffer executed in place (`vkCmdExecuteCommands`
+inside the shadow pass's rendering) or a separate primary buffer submitted
+first if the pass is self-contained. Meanwhile the main thread fast-forwards
+through the range, applying state only (no draws), and records the rest. Join
+before submit.
+
+**4. Check modes.** `gta4_native_parallel_shadow = off | inline | thread`:
+`inline` runs the worker code on the main thread, to separate refactor bugs
+from threading bugs. The Vulkan validation layer runs on a debug build if the
+phone allows it.
+
+**Risks.** State leaking out of the pass (D3D state persists; the main
+thread's fast-forward must apply every state change). Resolve and clear
+ordering around the shadow map. Constant-ring and descriptor-pool sizing per
+context. CPU heat from a fourth busy core.
 
 Expected total: game render thread ~23 → ~17 ms, recorder ~20 → ~14 ms
 (including shadows every 2nd frame). Then:
