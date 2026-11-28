@@ -57,10 +57,6 @@ Expected total: game render thread ~23 → ~17 ms, recorder ~20 → ~14 ms
 
 ## Performance options
 
-- [ ] **Traffic and pedestrian density slider** (100/75/50%). The car and ped
-  density multiplier natives, called every frame (the way health regen calls
-  natives). Cuts draws and the game's own AI, physics and animation time,
-  which nothing else reduces.
 - [ ] **Tree / tree shadow toggle.** Drop draws using the tree shaders at
   capture. Decide from the draw-list census (tree-imposters phase) and a park
   versus downtown run.
