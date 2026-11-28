@@ -19,6 +19,7 @@
 
 #include "gta4_quick_throw.h"
 #include "gta4_quicksave_hooks.h"
+#include "gta4_gameplay_input.h"
 
 #include <algorithm>
 #include <atomic>
@@ -91,7 +92,9 @@ uint64_t Now() {
                       .count());
 }
 
-void Filter(uint32_t user_index, X_INPUT_GAMEPAD* pad) noexcept {
+}  // namespace
+
+void FilterGamepad(uint32_t user_index, X_INPUT_GAMEPAD* pad) noexcept {
   (void)user_index;
   const uint16_t mask = g_button_mask.load(std::memory_order_relaxed);
   if (!mask) return;
@@ -108,6 +111,8 @@ void Filter(uint32_t user_index, X_INPUT_GAMEPAD* pad) noexcept {
   const int fire = g_fire_override.load(std::memory_order_relaxed);
   if (fire >= 0) pad->right_trigger = uint8_t(fire);
 }
+
+namespace {
 
 enum class State { kIdle, kEquipping, kCharging, kWaitingForThrow, kRecovering };
 
@@ -127,7 +132,6 @@ struct Throw {
 
 thread_local bool g_inside_poll = false;
 uint64_t g_next_update = 0;  // the hooks can run more than once a frame
-bool g_filter_registered = false;
 uint64_t g_next_config = 0;
 
 std::optional<uint32_t> Call(PPCContext& ctx, uint8_t* base, std::string_view name,
@@ -300,10 +304,7 @@ void Poll(PPCContext& ctx, uint8_t* base) {
     g_next_config = now + 500;
     const uint16_t mask = ButtonMask(REXCVAR_GET(gta4_quick_throw));
     g_button_mask.store(mask, std::memory_order_relaxed);
-    if (!g_filter_registered && mask) {
-      rex::input::SetGamepadFilter(&Filter);
-      g_filter_registered = true;
-    }
+    if (mask) gta4::gameplay_input::EnsureFilter();
   }
   if (g_throw.state == State::kIdle) {
     // After a throw: keep fire released until the gun is back, then hand the

@@ -649,6 +649,18 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_quick_throw"},
                     new String[] {"Default", "Off", "D-pad down", "D-pad up", "LB", "RB"},
                     new String[] {"off", "dpad_down", "dpad_up", "lb", "rb"}),
+            new GraphicsSetting("Button prompts",
+                    "Which controller's buttons the game shows. Auto follows the controller "
+                            + "connected at start",
+                    new String[] {"gta4_button_prompts"},
+                    new String[] {"Default", "Auto", "Xbox 360", "PlayStation 3", "PlayStation 4",
+                            "PlayStation 5", "Switch"},
+                    new String[] {"auto", "xbox360", "ps3", "ps4", "ps5", "switch"}),
+            new GraphicsSetting("Hold to sprint",
+                    "Controller: hold A to sprint instead of tapping it (on foot)",
+                    new String[] {"gta4_hold_to_sprint"},
+                    new String[] {"Default", "Off", "On"},
+                    new String[] {"false", "true"}),
             new GraphicsSetting("Health regen",
                     "After 5 seconds without damage, health slowly refills: to half the bar "
                             + "(like GTA V) or to full. Off in multiplayer",
