@@ -367,6 +367,9 @@ public class LibertyActivity extends SDLActivity {
             // play; a debug log is for diagnosing, so it is always on here.
             arguments.removeIf(a -> a.startsWith("--gta4_long_frame_report_ms="));
             arguments.add("--gta4_long_frame_report_ms=70");
+            // Per-phase draw-list time and DC classes (shadow pass research).
+            arguments.removeIf(a -> a.startsWith("--gta4_draw_list_census="));
+            arguments.add("--gta4_draw_list_census=true");
             mDebugLogFile = DebugLog.start(dataRoot);
         }
         if (!diagnosticsSet) {

@@ -24,6 +24,16 @@ class ScopedFinalComposite {
   bool previous_;
 };
 inline std::atomic<bool> temporal_inputs{false};
+// Draws submitted on this thread (the draw-list census reads the difference
+// across one list's execution).
+inline thread_local uint64_t submitted_draws=0;
+inline void CountSubmittedDraw(const void* command,size_t size){
+  using rex::graphics::gta4_native::CommandHeader;using rex::graphics::gta4_native::CommandType;
+  if(!command||size<sizeof(CommandHeader))return;
+  CommandHeader header;std::memcpy(&header,command,sizeof(header));
+  if(header.type==CommandType::kDrawPrimitive||header.type==CommandType::kDrawPrimitiveUp||
+     header.type==CommandType::kDrawIndexedPrimitive)++submitted_draws;
+}
 inline std::atomic<uint64_t> next_scope{1},unresolved_scopes{0},conflicting_scopes{0},oversized_envelopes{0};
 inline bool Enabled(){
   static const bool markers=[] {const char* p=std::getenv("REX_GTA4_GPU_PASS_MARKERS");return p&&std::strcmp(p,"1")==0;}();
@@ -52,6 +62,7 @@ template <typename Graphics>
 bool Submit(Graphics* graphics,uint32_t abi,const void* command,size_t size){
   using namespace rex::graphics::gta4_native;
   if(!graphics)return false;
+  CountSubmittedDraw(command,size);
   if(!Enabled())return graphics->SubmitTitleCommand(kTitleId,abi,command,size);
   std::array<uint8_t,4096> storage;
   const size_t packed=PackGpuPassEnvelope(storage,command,size,abi,current);
