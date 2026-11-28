@@ -47,6 +47,7 @@
 #include <rex/ui/window.h>
 
 #include "gta4_init.h"
+#include "gta4_draw_census.h"
 #include "gta4_gpu_pass_context.h"
 #include "gta4_aspect_hooks.h"
 #include "gta4_aspect_resolution.h"
@@ -4574,6 +4575,9 @@ extern "C" void sub_821BE8A0(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_828D41A8(PPCContext& ctx, uint8_t* base) {
+  if (gta4::draw_census::Enabled())
+    gta4::draw_census::NoteModelDraw(0, LoadU32(base, gta4::draw_census::kOverrideShaderGlobal),
+                                     uint32_t(ctx.lr));
   // This rigid-model entry passes r6 through as the material bucket, not a pose.
   temporal_host::Scope temporal_scope(ctx.r5.u32, ctx.r3.u32, 0);
   TraceKnownOffscreenTransformTransition("offscreen-transition-model-list-caller", ctx, base,

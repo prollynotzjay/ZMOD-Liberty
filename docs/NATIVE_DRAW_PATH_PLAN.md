@@ -151,10 +151,43 @@ Expected: the shadow pass on the game render thread from ~7 ms to ~2 ms
 these draws. Check on the PC by rendering the shadow map both ways in one
 frame and comparing the depth values (T3).
 
-Open questions for implementation: confirm vtable slots 8 and 11 against the
-drawable vtable; confirm the shadow pass is the only user of the override
-path; check whether casters need alpha testing (foliage) under the override
-shader; what `+512` (the fourth matrix) is used for.
+### The three open questions (checked 2026-11-28)
+
+No dump of the game's vtables exists in the repo (they are data in the
+executable), so these were answered from the code. A Debug Log run confirms
+them at runtime: `gta4_draw_list_census` now logs `draw-path` lines per phase
+(which drawable path ran, the override shader, the caller) and every
+override-shader set.
+
+1. **Vtable slots.** The slot 11 call in `sub_821BB6D8` passes drawable,
+   matrix, LOD 0, bucket and mask 0: exactly `sub_828CC1A0`'s parameters.
+   The slot 8 call passes drawable, matrix, bucket, 0, 0, but `sub_828D41A8`
+   takes the matrix in r5 and the LOD in r7. So slot 8 is most likely a thin
+   wrapper that tail-calls `sub_828D41A8` (a tail call leaves no frame, which
+   is why the profile shows `sub_828D41A8` directly under the command).
+   Either way the native slice hooks `sub_828CC1A0` itself, so it does not
+   depend on the slot numbers.
+2. **Who uses the override.** The override shader is set only through
+   `sub_821D5FF8` (one store), called from a generic callback command
+   (vtable `8200252C`, Execute `sub_82333800`). In the census that command
+   runs in the shadow pass exactly once per shadow list (266 a second = the
+   lists a second), and it is not among the reflection phase's top classes.
+   It is queued from `sub_822743E8` and `sub_82275B80` (the `0x8227xxxx`
+   shadow code, which also owns the shadow pass's `82009628` commands) and
+   from `sub_821DC630` (a large list builder, not identified). `sub_827D27D0`
+   sets and clears it internally for a special renderer. The new census lines
+   show every phase that sets it. The native path is gated on the phase
+   anyway: shadow pass only.
+3. **Alpha testing.** `sub_828CC1A0` binds no material at all, so casters on
+   that path cannot alpha-test with their own textures: they are pure depth
+   casters, and the native slice needs no textures. On the normal path the
+   override replaces each material's shader too, so its passes bind the
+   override's own textures, not the material's. Foliage that needs cut-out
+   shadows must come through other command classes; those stay on the old
+   path.
+
+Still open: what the fourth matrix (+512) is for. It is uploaded with the
+others, so the native path computes and uploads it the same way.
 
 ## 4. Testing on the PC instead of the phone
 

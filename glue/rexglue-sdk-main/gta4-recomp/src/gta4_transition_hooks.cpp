@@ -18,6 +18,7 @@
 #include <rex/diagnostics/gta4_transition.h>
 #include <rex/thread.h>
 
+#include "gta4_draw_census.h"
 #include "gta4_init.h"
 #include "gta4_gpu_pass_context.h"
 
@@ -182,6 +183,19 @@ struct Pending { uint32_t phase = UINT32_MAX; std::vector<uint32_t> vtables; boo
 std::mutex mutex;
 std::array<Phase, kPhases + 1> phases{};  // [kPhases]: phase unknown
 std::unordered_map<uint64_t, uint64_t> classes;  // phase << 32 | vtable -> DCs
+// Retail phase of the list running on this thread (UINT32_MAX outside one).
+thread_local uint32_t current_phase = UINT32_MAX;
+struct DrawKey {
+  uint32_t phase, path, override_shader, caller;
+  bool operator==(const DrawKey&) const = default;
+};
+struct DrawKeyHash {
+  size_t operator()(const DrawKey& k) const {
+    return (size_t(k.phase) * 0x9E3779B1u) ^ (size_t(k.path) << 7) ^ k.override_shader ^
+           (size_t(k.caller) << 3);
+  }
+};
+std::unordered_map<DrawKey, uint64_t, DrawKeyHash> model_draws;  // path 0/1, 2 = override set
 uint64_t window_begin = 0;
 
 Pending Walk(uint8_t* base, uint32_t arena, uint32_t offset, uint32_t end_token, uint32_t ordinal,
@@ -249,6 +263,20 @@ void Record(uint8_t* base, const Pending& pending, uint64_t draws, uint64_t tick
                   wanted, vtable, execute.value_or(0), count / seconds);
     }
   }
+  // Model draw paths and override shader sets per phase.
+  std::vector<std::pair<uint64_t, DrawKey>> draws;
+  for (const auto& [key, count] : model_draws) draws.emplace_back(count, key);
+  std::sort(draws.rbegin(), draws.rend(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  if (draws.size() > 40) draws.resize(40);
+  for (const auto& [count, key] : draws) {
+    static const char* const kPath[] = {"normal(828D41A8)", "override(828CC1A0)", "override-set"};
+    REXLOG_INFO("gta4-dl-census: draw-path phase={} path={} override={:08X} caller={:08X} "
+                "per-s={:.1f}",
+                key.phase == UINT32_MAX ? -1 : int(key.phase), kPath[key.path < 3 ? key.path : 0],
+                key.override_shader, key.caller, count / seconds);
+  }
+  model_draws.clear();
   phases = {};
   classes.clear();
 }
@@ -284,7 +312,10 @@ extern "C" void sub_821BB2D0(PPCContext& ctx, uint8_t* base) {
       (uint64_t{argument5} << 32) | argument6,
       (generation << 32) | rex::thread::current_thread_system_id());
 
+  const uint32_t census_previous_phase = census::current_phase;
+  if (census_enabled) census::current_phase = census_list.phase;
   __imp__sub_821BB2D0(ctx, base);
+  if (census_enabled) census::current_phase = census_previous_phase;
 
   const uint64_t elapsed =
       rex::chrono::Clock::QueryHostTickCount() - begin_tick;
@@ -331,4 +362,31 @@ extern "C" void sub_82526578(PPCContext& ctx,uint8_t* base) {
 extern "C" void sub_82526058(PPCContext& ctx,uint8_t* base) {
   rex::audio::handoff::Span span("cutscene-stop",0x82526058,ctx.r3.u32,ctx.r4.u32);
   __imp__sub_82526058(ctx,base);
+}
+
+namespace gta4::draw_census {
+bool Enabled() { return REXCVAR_GET(gta4_draw_list_census); }
+void NoteModelDraw(uint32_t path, uint32_t override_shader, uint32_t caller) {
+  std::lock_guard lock(census::mutex);
+  ++census::model_draws[{census::current_phase, path, override_shader, caller}];
+}
+void NoteOverrideSet(uint32_t shader, uint32_t caller) {
+  std::lock_guard lock(census::mutex);
+  ++census::model_draws[{census::current_phase, 2, shader, caller}];
+}
+}  // namespace gta4::draw_census
+
+// Override path of the drawable draw (no per-material binding). Census only.
+extern "C" void sub_828CC1A0(PPCContext& ctx, uint8_t* base) {
+  if (gta4::draw_census::Enabled())
+    gta4::draw_census::NoteModelDraw(1, REX_LOAD_U32(gta4::draw_census::kOverrideShaderGlobal),
+                                     uint32_t(ctx.lr));
+  __imp__sub_828CC1A0(ctx, base);
+}
+
+// Sets RAGE's override shader (called through a generic callback command).
+extern "C" void sub_821D5FF8(PPCContext& ctx, uint8_t* base) {
+  if (gta4::draw_census::Enabled())
+    gta4::draw_census::NoteOverrideSet(ctx.r3.u32, uint32_t(ctx.lr));
+  __imp__sub_821D5FF8(ctx, base);
 }
