@@ -649,6 +649,12 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_quick_throw"},
                     new String[] {"Default", "Off", "D-pad down", "D-pad up", "LB", "RB"},
                     new String[] {"off", "dpad_down", "dpad_up", "lb", "rb"}),
+            new GraphicsSetting("Health regen",
+                    "After 5 seconds without damage, health slowly refills: to half the bar "
+                            + "(like GTA V) or to full. Off in multiplayer",
+                    new String[] {"gta4_health_regen"},
+                    new String[] {"Default", "Off", "Half bar", "Full bar"},
+                    new String[] {"off", "half", "full"}),
             new GraphicsSetting("Performance report",
                     "Logs what slowed down long frames, at a small CPU cost. Play (Debug Log) "
                             + "always turns it on",

@@ -1,5 +1,6 @@
 #include "gta4_quicksave_hooks.h"
 #include "gta4_quick_throw.h"
+#include "gta4_health_regen.h"
 #include "input/context_touch_activity.h"
 #include "gta4_quicksave_policy.h"
 #include "gta4_phone_quicksave_profiles.h"
@@ -135,7 +136,10 @@ std::array natives = {NativeEntry{"GET_PLAYER_ID"},
                       NativeEntry{"IS_CHAR_ON_FOOT"},
                       NativeEntry{"IS_CHAR_IN_ANY_CAR"},
                       NativeEntry{"IS_CHAR_GETTING_IN_TO_A_CAR"},
-                      NativeEntry{"IS_PED_IN_COVER"}};
+                      NativeEntry{"IS_PED_IN_COVER"},
+                      // gta4_health_regen.cpp
+                      NativeEntry{"GET_CHAR_HEALTH"},
+                      NativeEntry{"SET_CHAR_HEALTH"}};
 uint32_t NativeAddress(std::string_view name) {
   std::lock_guard lock(native_mutex);
   for (const auto& n : natives)
@@ -660,9 +664,11 @@ extern "C" void sub_825E87C8(PPCContext& ctx, uint8_t* base) {
   __imp__sub_825E87C8(ctx, base);
   gta4::quicksave::Poll(ctx, base);
   gta4::quick_throw::Poll(ctx, base);
+  gta4::health_regen::Poll(ctx, base);
 }
 extern "C" void sub_82243260(PPCContext& ctx, uint8_t* base) {
   __imp__sub_82243260(ctx, base);
   gta4::quicksave::Poll(ctx, base);
   gta4::quick_throw::Poll(ctx, base);
+  gta4::health_regen::Poll(ctx, base);
 }
