@@ -2090,8 +2090,15 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    /** Original menu sounds (assets/sounds): move, select and back. */
+    /**
+     * Original menu sounds (assets/sounds): move, select and back. Off: the
+     * launcher is silent (nothing is loaded, so playSound does nothing; the
+     * system click sound stays disabled by installSoundHooks).
+     */
+    private static final boolean MENU_SOUNDS = false;
+
     private void loadSounds() {
+        if (!MENU_SOUNDS) return;
         try {
             mSounds = new android.media.SoundPool.Builder()
                     .setMaxStreams(4)
