@@ -64,10 +64,18 @@ Expected total: game render thread ~23 → ~17 ms, recorder ~20 → ~14 ms
 
 ## Shadows
 
-- [ ] **Verify shadows every 2nd frame** (build 3b99841): `shadow-skipped=`
-  ~800 per frame in a Debug Log, no flicker.
-- [ ] **Game-side shadow DC filtering** (saves up to ~3 ms of game code on
-  skipped frames). Needs the `gta4-dl-census:` lines from a Debug Log run with
+- [x] **Shadows every 2nd frame: dropped** (tested 2026-11-28). The skip works
+  (~790 commands/frame left out, shadow phase 6.95 -> 4.73 ms/frame), but the
+  shadows jump: the map follows the camera, and on a skipped frame the old map
+  is projected with this frame's shadow matrix. The launcher is back to on/off;
+  Off now leaves the map's draws out at capture too.
+- Census (Debug Log, 2026-11-28, ms per frame on the game render thread):
+  shadow (21) 6.95 for ~1100 draws, scene-to-gbuffer (31) 5.1, draw-scene (15)
+  2.9, water reflection (17) 1.2, environment reflection (19) 1.0, and phase 26
+  7.8 ms with no draws (probably the frame-limit or present wait; check).
+- [ ] **Game-side shadow DC filtering** (~2.5 ms of game code per frame for
+  shadows, measured; only useful with shadows Off or if a stale-matrix fix is
+  found). Needs the `gta4-dl-census:` lines from a Debug Log run with
   shadows on Every frame. Classify phase-21 DC classes by their Execute
   address, then skip only the draw DCs on skipped frames.
 

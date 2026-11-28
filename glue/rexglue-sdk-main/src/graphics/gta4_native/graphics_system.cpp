@@ -4701,8 +4701,10 @@ Gta4NativeGraphicsSystem::DecodeFixedFunctionState(std::span<const uint8_t> devi
 }
 
 bool Gta4NativeGraphicsSystem::SkipShadowCapture(const void* command, size_t command_size) {
+  // Off (0): the map's draws are left out every frame; its clear and resolve
+  // still run, so it holds the cleared value (no sun shadow).
   const uint32_t interval = REXCVAR_GET(gta4_native_shadow_interval);
-  if (interval < 2 || command_size < sizeof(CommandHeader)) return false;
+  if (interval == 1 || command_size < sizeof(CommandHeader)) return false;
   CommandHeader header;
   std::memcpy(&header, command, sizeof(header));
   if (header.type == CommandType::kPresent) {
@@ -4712,9 +4714,10 @@ bool Gta4NativeGraphicsSystem::SkipShadowCapture(const void* command, size_t com
   const bool draw = header.type == CommandType::kDrawPrimitive ||
                     header.type == CommandType::kDrawPrimitiveUp ||
                     header.type == CommandType::kDrawIndexedPrimitive;
-  const bool skip_frame = producer_shadow_frame_ % interval != 0;
+  const bool off = interval == 0;
+  const bool skip_frame = off || producer_shadow_frame_ % interval != 0;
   if (header.type == CommandType::kResolve) {
-    if (!skip_frame || !producer_shadow_depth_handle_ || command_size != sizeof(ResolveCommand))
+    if (off || !skip_frame || !producer_shadow_depth_handle_ || command_size != sizeof(ResolveCommand))
       return false;
     const auto& resolve = *static_cast<const ResolveCommand*>(command);
     // The shadow texture keeps the last rendered frame's map.
@@ -4737,8 +4740,8 @@ bool Gta4NativeGraphicsSystem::SkipShadowCapture(const void* command, size_t com
       if (depth.width < 512 || depth.width != depth.height) return false;
       producer_shadow_depth_handle_ = depth_handle;
     }
-  } else if (depth_handle != producer_shadow_depth_handle_) {
-    return false;
+  } else if (off || depth_handle != producer_shadow_depth_handle_) {
+    return false;  // clears always run when off
   }
   if (!skip_frame) return false;
   // State set before this command stays in producer_pending_state_ and goes

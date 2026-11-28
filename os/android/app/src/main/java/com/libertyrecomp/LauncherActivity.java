@@ -1810,10 +1810,11 @@ public class LauncherActivity extends Activity {
     private static final String PERF_WATER_REFLECTIONS = "water_reflection_interval";
     private static final String PERF_OTHER_REFLECTIONS = "other_reflection_interval";
 
-    /** Sun shadow interval: 1 every frame, 2-3 every Nth, 0 off (older "off" checkbox: 0). */
+    /** Sun shadows: 1 on, 0 off. Every 2nd/3rd frame made shadows jump (the
+     *  map follows the camera), so a saved 2 or 3 now means on. */
     private int shadowInterval(android.content.SharedPreferences perf) {
         if (perf.getBoolean(PERF_SHADOWS_OFF, false)) return 0;
-        return perf.getInt(PERF_SHADOW_INTERVAL, 1);
+        return perf.getInt(PERF_SHADOW_INTERVAL, 1) == 0 ? 0 : 1;
     }
 
     private android.content.SharedPreferences perfTestPreferences() {
@@ -1871,9 +1872,10 @@ public class LauncherActivity extends Activity {
                 perf.getBoolean(PERF_SAFE_MODE, false));
         panel.addView(safeMode, matchWrap(dp(4)));
 
-        // Every 2nd frame halves the shadow map's recording cost; fast movers'
-        // shadows may lag a frame. Off: nothing casts a sun shadow.
-        RadioGroup shadows = intervalChoice(panel, "Sun shadows", shadowInterval(perf), 3000);
+        android.widget.CheckBox shadows = styledCheck("Sun shadows off",
+                "Nothing casts a sun shadow; saves about 7 ms of game thread time a frame.",
+                shadowInterval(perf) == 0);
+        panel.addView(shadows, matchWrap(dp(4)));
         RadioGroup water = intervalChoice(panel, "Water reflections",
                 perf.getInt(PERF_WATER_REFLECTIONS, 1), 1000);
         RadioGroup other = intervalChoice(panel, "Other reflections (cars, windows)",
@@ -1903,7 +1905,7 @@ public class LauncherActivity extends Activity {
             perf.edit()
                     .putBoolean(PERF_HALF_DRAW_DISTANCE, drawDistance.isChecked())
                     .putBoolean(PERF_SHADOWS_OFF, false)
-                    .putInt(PERF_SHADOW_INTERVAL, checkedInterval(shadows, 3000))
+                    .putInt(PERF_SHADOW_INTERVAL, shadows.isChecked() ? 0 : 1)
                     .putBoolean(PERF_GPU_TURBO, turbo.isChecked())
                     .putBoolean(PERF_SUSTAINED, sustained.isChecked())
                     .putBoolean(PERF_THERMAL_GUARD, thermalGuard.isChecked())
