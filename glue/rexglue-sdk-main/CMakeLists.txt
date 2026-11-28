@@ -273,6 +273,30 @@ add_subdirectory(src/kernel)
 add_subdirectory(src/codegen)
 add_subdirectory(src/rexglue)
 
+# Android PGO for librexruntime and the object libraries built into it (same
+# LIBERTY_ANDROID_PGO switch as libmain and the renderer): "generate" records
+# rexruntime-*.profraw next to the others, a .profdata path optimizes with it.
+# Third-party static libraries inside it (mspack LZX, audio decoders) are not
+# instrumented.
+if(ANDROID AND LIBERTY_ANDROID_PGO)
+    set(LIBERTY_PGO_RUNTIME_TARGETS rexruntime rexcore rexfilesystem rexui rexinput rexaudio)
+    if(LIBERTY_ANDROID_PGO STREQUAL "generate")
+        target_sources(rexruntime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/system/android_pgo_dump.cpp)
+        foreach(pgo_target IN LISTS LIBERTY_PGO_RUNTIME_TARGETS)
+            target_compile_options(${pgo_target} PRIVATE -fprofile-generate)
+        endforeach()
+        target_compile_definitions(rexruntime PRIVATE LIBERTY_PGO_GENERATE=1)
+        target_link_options(rexruntime PRIVATE -fprofile-generate)
+        target_link_libraries(rexruntime PRIVATE log)
+    else()
+        foreach(pgo_target IN LISTS LIBERTY_PGO_RUNTIME_TARGETS)
+            target_compile_options(${pgo_target} PRIVATE "-fprofile-use=${LIBERTY_ANDROID_PGO}"
+                -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+        endforeach()
+        target_link_options(rexruntime PRIVATE "-fprofile-use=${LIBERTY_ANDROID_PGO}")
+    endif()
+endif()
+
 # The GTA IV title is kept as an optional SDK consumer so normal RexGlue builds
 # stay lightweight while the live application can still be configured entirely
 # from this source tree.  gta4-recomp uses rexglue_configure_target(), which is
