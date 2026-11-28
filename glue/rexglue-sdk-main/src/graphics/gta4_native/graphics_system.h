@@ -41,6 +41,11 @@
 #include <rex/system/interfaces/graphics.h>
 #include <rex/ui/vulkan/device.h>
 
+// Vulkan Memory Allocator handles (vk_mem_alloc.h declares them the same way);
+// the full header is only needed in graphics_system.cpp.
+typedef struct VmaAllocator_T* VmaAllocator;
+typedef struct VmaAllocation_T* VmaAllocation;
+
 #include "postfx_resource_pool.h"
 #include "dirty_state_delta.h"
 #include "frame_constant_arena.h"
@@ -994,7 +999,12 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
 
   struct NativeImageResource {
     VkImage image = VK_NULL_HANDLE;
+    // Exactly one of memory (a dedicated allocation) and vma_allocation (a
+    // sub-allocation from texture_vma_allocator_) is set for a live image.
+    // memory stays VK_NULL_HANDLE for sub-allocations, so the memory-identity
+    // checks between images never see two textures sharing a VMA block.
     VkDeviceMemory memory = VK_NULL_HANDLE;
+    VmaAllocation vma_allocation = nullptr;
     VkImageView view = VK_NULL_HANDLE;
     VkDeviceSize allocation_size = 0;
     uint32_t memory_type = UINT32_MAX;
@@ -1477,6 +1487,9 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     }
   };
 
+  // True when a sun shadow map draw, clear or resolve is left out of this
+  // frame's capture (gta4_native_shadow_interval > 1). command_capture_mutex_.
+  bool SkipShadowCapture(const void* command, size_t command_size);
   bool ValidateAndCopyCommand(const void* command, size_t command_size,
                               NativeCommand& native_command);
   void TraceNativeRendererEvent(std::string_view point, std::string_view details = {});
@@ -2224,6 +2237,13 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::mutex command_capture_mutex_;
   // State commands absorbed since the last queued command (command_capture_mutex_).
   std::vector<uint8_t> producer_pending_state_;
+  // Shadow interval skip (command_capture_mutex_): presents captured, the
+  // shadow map's depth surface, and the constant dirty bits of the draws and
+  // clears left out, merged into the next captured one of the same device.
+  uint64_t producer_shadow_frame_ = 0;
+  uint32_t producer_shadow_depth_handle_ = 0;
+  uint32_t producer_skipped_dirty_device_ = 0;
+  NativeDirtyWords producer_skipped_dirty_{};
   std::mutex device_snapshot_mutex_;
   std::unordered_map<uint32_t, std::shared_ptr<const std::vector<uint8_t>>> last_device_snapshots_;
   std::unordered_set<uint32_t> initialized_constant_capture_devices_;
@@ -2817,6 +2837,26 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   uint64_t texture_image_evicted_bytes_ = 0;
   uint64_t texture_allocation_retry_count_ = 0;
   uint64_t texture_allocation_failure_count_ = 0;
+  // Sub-allocates CPU-uploaded texture images from large memory blocks instead
+  // of one vkAllocateMemory per image. Internally synchronized: the texture
+  // reclaimer frees images on its own thread. Destroyed after every texture.
+  VmaAllocator texture_vma_allocator_ = nullptr;
+  bool texture_vma_allocator_failed_ = false;
+  // Recorder-thread caches for texture creation: the driver's image format
+  // limits per (format, type, tiling, usage, flags) - nullopt when that tuple
+  // is unsupported - and the device memory properties. Both are constant for
+  // the device; asking the driver for every new texture added up during
+  // streaming bursts (hundreds of new textures in one frame).
+  std::map<std::array<uint32_t, 5>, std::optional<VkImageFormatProperties>>
+      texture_image_format_cache_;
+  std::optional<VkPhysicalDeviceMemoryProperties> texture_memory_properties_;
+  uint64_t texture_vma_allocation_count_ = 0;
+  // gta4_native_texture_create_budget_ms (recorder thread): the frame whose
+  // budget is being spent, the ticks spent creating new guest texture images
+  // in it, and whether the last GetOrCreateTextureImage call deferred one.
+  uint64_t texture_create_budget_frame_ = UINT64_MAX;
+  uint64_t texture_create_spent_ticks_ = 0;
+  bool last_texture_deferred_ = false;
   std::vector<std::unique_ptr<NativeSurfaceImage>> native_surface_images_;
   std::unordered_map<uint32_t, std::vector<NativeSurfaceImage*>> surface_images_by_handle_;
   struct NativeTextureReadback {

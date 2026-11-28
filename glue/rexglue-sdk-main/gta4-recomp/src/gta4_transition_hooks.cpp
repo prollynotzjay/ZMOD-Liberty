@@ -1,5 +1,15 @@
 #include <cstdint>
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <rex/cvar.h>
+#include <rex/logging.h>
 
 #include <rex/chrono/clock.h>
 #include <rex/audio/handoff_trace.h>
@@ -140,21 +150,123 @@ extern "C" void sub_821BB3D8(PPCContext& ctx, uint8_t* base) {
       (generation << 32) | uint32_t(elapsed));
 }
 
+REXCVAR_DEFINE_BOOL(gta4_draw_list_census, false, "GTA IV/Diagnostics",
+                    "Log, per render phase, the time its draw lists take and which "
+                    "draw commands (DC classes) they run (on in a Debug Log)");
+
+namespace {
+
+std::optional<uint32_t> ReadGuestWordChecked(uint8_t* base, uint32_t address) {
+  auto* kernel=REX_KERNEL_STATE();auto* memory=kernel?kernel->memory():nullptr;
+  auto* heap=memory?memory->LookupHeap(address):nullptr;
+  if(!base||!heap||address>UINT32_MAX-3||heap!=memory->LookupHeap(address+3))return {};
+  const auto access=heap->QueryRangeAccess(address,address+3);
+  using rex::memory::PageAccess;
+  if(access!=PageAccess::kReadOnly&&access!=PageAccess::kReadWrite&&
+     access!=PageAccess::kExecuteReadOnly&&access!=PageAccess::kExecuteReadWrite)return {};
+  return REX_LOAD_U32(address);
+}
+
+// Draw-list census (gta4_draw_list_census). Before a list runs, its DCs are
+// walked as sub_821BB2D0 walks them (header word +4: size = (word >> 3) &
+// 0x7FF0, id = word >> 18; the DC whose id is the end token is the last) and
+// counted by vtable; the run is timed and the draws it submitted counted.
+// Every 10 s it logs, per retail phase, lists/DCs/draws/ms per second, then
+// the DC classes of the shadow and reflection phases with their Execute
+// (vtable slot 1) address, which tells draw DCs from state DCs.
+namespace census {
+constexpr uint32_t kPhases = 40;
+constexpr uint32_t kMaximumWalk = 8192;
+struct Phase { uint64_t lists = 0, dcs = 0, draws = 0, ticks = 0, unwalked = 0; };
+struct Pending { uint32_t phase = UINT32_MAX; std::vector<uint32_t> vtables; bool walked = false; };
+std::mutex mutex;
+std::array<Phase, kPhases + 1> phases{};  // [kPhases]: phase unknown
+std::unordered_map<uint64_t, uint64_t> classes;  // phase << 32 | vtable -> DCs
+uint64_t window_begin = 0;
+
+Pending Walk(uint8_t* base, uint32_t arena, uint32_t offset, uint32_t end_token, uint32_t ordinal,
+             uint32_t r13) {
+  Pending pending;
+  const auto read = [base](uint32_t address) { return ReadGuestWordChecked(base, address); };
+  const auto origin = rex::graphics::gta4_native::DecodeExecutedGpuDrawList(
+      arena, offset, end_token, ordinal, r13, read);
+  if (origin.attributed()) pending.phase = origin.retail_phase;
+  const auto selector = read(arena + 16);
+  if (!selector || *selector > 1) return pending;
+  const auto page = read(arena + *selector * 4);
+  if (!page || !*page) return pending;
+  uint32_t cursor = offset;
+  for (uint32_t count = 0; count < kMaximumWalk; ++count) {
+    if (cursor > rex::graphics::gta4_native::kRetailCommandArenaCapacity - 8) return pending;
+    const auto vtable = read(*page + cursor);
+    const auto word = read(*page + cursor + 4);
+    if (!vtable || !word) return pending;
+    pending.vtables.push_back(*vtable);
+    if ((*word >> 18) == end_token) { pending.walked = true; return pending; }
+    const uint32_t size = (*word >> 3) & 0x7FF0;
+    if (!size) return pending;
+    cursor += size;
+  }
+  return pending;
+}
+
+void Record(uint8_t* base, const Pending& pending, uint64_t draws, uint64_t ticks) {
+  std::lock_guard lock(mutex);
+  const uint32_t slot = pending.phase < kPhases ? pending.phase : kPhases;
+  Phase& phase = phases[slot];
+  ++phase.lists;
+  phase.dcs += pending.vtables.size();
+  phase.draws += draws;
+  phase.ticks += ticks;
+  if (!pending.walked) ++phase.unwalked;
+  for (const uint32_t vtable : pending.vtables) ++classes[(uint64_t{slot} << 32) | vtable];
+  const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+  const uint64_t frequency = rex::chrono::Clock::QueryHostTickFrequency();
+  if (!window_begin) { window_begin = now; return; }
+  if (!frequency || now - window_begin < frequency * 10) return;
+  const double seconds = double(now - window_begin) / double(frequency);
+  window_begin = now;
+  for (uint32_t index = 0; index <= kPhases; ++index) {
+    const Phase& p = phases[index];
+    if (!p.lists) continue;
+    REXLOG_INFO("gta4-dl-census: phase={}({}) lists/s={:.1f} dcs/s={:.0f} draws/s={:.0f} "
+                "ms/s={:.1f} unwalked={}",
+                index == kPhases ? -1 : int(index),
+                index == kPhases ? "unknown" : rex::graphics::gta4_native::RetailGpuPassName(index),
+                p.lists / seconds, p.dcs / seconds, p.draws / seconds,
+                1000.0 * double(p.ticks) / double(frequency) / seconds, p.unwalked);
+  }
+  // Shadow (21) and reflections (17, 19, 20, 36): their top DC classes.
+  for (const uint32_t wanted : {21u, 17u, 19u, 20u, 36u}) {
+    std::vector<std::pair<uint64_t, uint32_t>> top;
+    for (const auto& [key, count] : classes)
+      if ((key >> 32) == wanted) top.emplace_back(count, uint32_t(key));
+    std::sort(top.rbegin(), top.rend());
+    if (top.size() > 24) top.resize(24);
+    for (const auto& [count, vtable] : top) {
+      const auto execute = ReadGuestWordChecked(base, vtable + 4);
+      REXLOG_INFO("gta4-dl-census: phase={} dc-vtable={:08X} execute={:08X} dcs/s={:.1f}",
+                  wanted, vtable, execute.value_or(0), count / seconds);
+    }
+  }
+  phases = {};
+  classes.clear();
+}
+}  // namespace census
+
+}  // namespace
+
 extern "C" void sub_821BB2D0(PPCContext& ctx, uint8_t* base) {
   // This is the real deferred-DC execution boundary. The producer's phase
   // scope may have ended long before this list runs on the consuming thread.
   const gta4::gpu_pass::ScopedExecutedList gpu_pass_scope(
       ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r13.u32,
-      [base](uint32_t address)->std::optional<uint32_t> {
-        auto* kernel=REX_KERNEL_STATE();auto* memory=kernel?kernel->memory():nullptr;
-        auto* heap=memory?memory->LookupHeap(address):nullptr;
-        if(!base||!heap||address>UINT32_MAX-3||heap!=memory->LookupHeap(address+3))return {};
-        const auto access=heap->QueryRangeAccess(address,address+3);
-        using rex::memory::PageAccess;
-        if(access!=PageAccess::kReadOnly&&access!=PageAccess::kReadWrite&&
-           access!=PageAccess::kExecuteReadOnly&&access!=PageAccess::kExecuteReadWrite)return {};
-        return REX_LOAD_U32(address);
-      });
+      [base](uint32_t address) { return ReadGuestWordChecked(base, address); });
+  const bool census_enabled = REXCVAR_GET(gta4_draw_list_census);
+  census::Pending census_list;
+  if (census_enabled)
+    census_list = census::Walk(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r13.u32);
+  const uint64_t census_draws = gta4::gpu_pass::submitted_draws;
   const uint32_t caller = static_cast<uint32_t>(ctx.lr);
   const uint32_t argument3 = ctx.r3.u32;
   const uint32_t argument4 = ctx.r4.u32;
@@ -176,6 +288,8 @@ extern "C" void sub_821BB2D0(PPCContext& ctx, uint8_t* base) {
 
   const uint64_t elapsed =
       rex::chrono::Clock::QueryHostTickCount() - begin_tick;
+  if (census_enabled)
+    census::Record(base, census_list, gta4::gpu_pass::submitted_draws - census_draws, elapsed);
   rex::diagnostics::gta4_transition::Record(
       rex::diagnostics::gta4_transition::EventSource::kGuest,
       rex::diagnostics::gta4_transition::EventType::kCommandArenaConsumeEnd,

@@ -30,9 +30,9 @@ on:
         options: [mali, adreno]
         default: mali
       cpu:
-        description: 'CPU target: compatible = all phones; armv9 = Dimensity 8400 and newer only (faster, crashes on older phones)'
+        description: 'CPU target: compatible = all phones; armv9 = Dimensity 8400 and newer only (faster, crashes on older phones); a715 = Dimensity 8300/9200 class (ARMv9.0) and newer'
         type: choice
-        options: [compatible, armv9]
+        options: [compatible, armv9, a715]
         default: compatible
       pgo:
         description: 'Profile-guided optimization: off = normal; generate = recording APK (slower, for collecting a profile); use = optimized with the recordings in os/android/pgo'
@@ -158,3 +158,12 @@ jobs:
           path: ${{ env.APK_NAME }}
           if-no-files-found: error
           retention-days: 30
+
+      # Function names for simpleperf profiles of this (stripped) APK.
+      - name: Upload the symbol lists
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-${{ env.APK_NAME }}
+          path: out/symbols
+          if-no-files-found: ignore
+          retention-days: 14

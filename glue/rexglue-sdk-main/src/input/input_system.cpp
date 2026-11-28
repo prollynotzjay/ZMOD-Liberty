@@ -238,6 +238,8 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
     first_result = false;
   }
 
+  if (!first_result) ApplyGamepadFilter(user_index, &merged.gamepad);
+
   if (first_result) {
     if (user_index < merged_state_trackers_.size()) {
       std::lock_guard lock(merged_state_mutex_);

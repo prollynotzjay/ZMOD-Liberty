@@ -134,6 +134,7 @@ class VulkanDevice {
     bool depthClipControl = false;
     bool fillModeNonSolid = false;
     bool samplerAnisotropy = false;
+    bool textureCompressionASTC_LDR = false;
     bool occlusionQueryPrecise = false;
     bool vertexPipelineStoresAndAtomics = false;
     bool fragmentStoresAndAtomics = false;

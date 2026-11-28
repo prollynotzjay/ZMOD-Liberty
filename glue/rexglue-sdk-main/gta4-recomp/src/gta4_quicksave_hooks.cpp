@@ -1,4 +1,7 @@
 #include "gta4_quicksave_hooks.h"
+#include "gta4_quick_throw.h"
+#include "gta4_health_regen.h"
+#include "gta4_gameplay_input.h"
 #include "input/context_touch_activity.h"
 #include "gta4_quicksave_policy.h"
 #include "gta4_phone_quicksave_profiles.h"
@@ -124,7 +127,20 @@ std::array natives = {NativeEntry{"GET_PLAYER_ID"},
                       NativeEntry{"IS_NETWORK_GAME_RUNNING"},
                       NativeEntry{"NETWORK_IS_SESSION_STARTED"},
                       NativeEntry{"IS_WANTED_LEVEL_GREATER"},
-                      NativeEntry{"PRINT_HELP"}};
+                      NativeEntry{"PRINT_HELP"},
+                      // gta4_quick_throw.cpp
+                      NativeEntry{"GET_CURRENT_CHAR_WEAPON"},
+                      NativeEntry{"SET_CURRENT_CHAR_WEAPON"},
+                      NativeEntry{"GET_AMMO_IN_CHAR_WEAPON"},
+                      NativeEntry{"HAS_CHAR_GOT_WEAPON"},
+                      NativeEntry{"IS_PAUSE_MENU_ACTIVE"},
+                      NativeEntry{"IS_CHAR_ON_FOOT"},
+                      NativeEntry{"IS_CHAR_IN_ANY_CAR"},
+                      NativeEntry{"IS_CHAR_GETTING_IN_TO_A_CAR"},
+                      NativeEntry{"IS_PED_IN_COVER"},
+                      // gta4_health_regen.cpp
+                      NativeEntry{"GET_CHAR_HEALTH"},
+                      NativeEntry{"SET_CHAR_HEALTH"}};
 uint32_t NativeAddress(std::string_view name) {
   std::lock_guard lock(native_mutex);
   for (const auto& n : natives)
@@ -146,16 +162,21 @@ std::optional<uint32_t> Invoke(PPCContext& parent, uint8_t* base, std::string_vi
   const uint32_t frame = (parent.r1.u32 - 0x200u) & ~15u;
   if (!Span(base, frame, 0x200, true))
     return std::nullopt;
-  const uint32_t context = frame + 0x80, result = frame + 0xC0, arguments = frame + 0xD0;
+  // output: separate from result, because some natives both write through
+  // their pointer argument and return a status (GET_CURRENT_CHAR_WEAPON
+  // returns 1 after storing the weapon, which overwrote it in a shared slot).
+  const uint32_t context = frame + 0x80, result = frame + 0xC0, arguments = frame + 0xD0,
+                 output = frame + 0xF0;
   Write(base, frame, parent.r1.u32);
   Write(base, context, result);
   Write(base, context + 4, uint32_t(values.size()));
   Write(base, context + 8, arguments);
   Write(base, context + 12, 0);
   Write(base, result, 0);
+  Write(base, output, 0);
   size_t i = 0;
   for (const auto value : values) {
-    Write(base, arguments + uint32_t(i) * 4, int(i) == output_argument ? result : value);
+    Write(base, arguments + uint32_t(i) * 4, int(i) == output_argument ? output : value);
     ++i;
   }
   PPCContext call = parent;
@@ -163,7 +184,7 @@ std::optional<uint32_t> Invoke(PPCContext& parent, uint8_t* base, std::string_vi
   call.r3.u32 = context;
   call.lr = 0x82844BA0;
   function(call, base);
-  return Read(base, result);
+  return Read(base, output_argument >= 0 ? output : result);
 }
 struct Text {
   std::string_view key, value;
@@ -491,6 +512,16 @@ struct LoadFrame {
 thread_local LoadFrame* loading = nullptr;
 }  // namespace
 
+std::optional<uint32_t> InvokeNative(PPCContext& parent, uint8_t* base, std::string_view name,
+                                     std::initializer_list<uint32_t> values,
+                                     int output_argument) {
+  return Invoke(parent, base, name, values, output_argument);
+}
+uint32_t CurrentPlayerIndex(uint8_t* base) {
+  const Session session = CurrentSession(base);
+  return session.player < 4 ? session.player : UINT32_MAX;
+}
+
 void ObserveNativeRegistration(PPCContext& context, uint8_t* base) {
   const auto name = String(base, context.r3.u32);
   if (name.empty())
@@ -638,8 +669,14 @@ extern "C" void sub_82846780(PPCContext& ctx, uint8_t* base) {
 extern "C" void sub_825E87C8(PPCContext& ctx, uint8_t* base) {
   __imp__sub_825E87C8(ctx, base);
   gta4::quicksave::Poll(ctx, base);
+  gta4::quick_throw::Poll(ctx, base);
+  gta4::health_regen::Poll(ctx, base);
+  gta4::hold_sprint::Poll(ctx, base);
 }
 extern "C" void sub_82243260(PPCContext& ctx, uint8_t* base) {
   __imp__sub_82243260(ctx, base);
   gta4::quicksave::Poll(ctx, base);
+  gta4::quick_throw::Poll(ctx, base);
+  gta4::health_regen::Poll(ctx, base);
+  gta4::hold_sprint::Poll(ctx, base);
 }

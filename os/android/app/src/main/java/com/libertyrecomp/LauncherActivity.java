@@ -638,6 +638,59 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_frame_limit"},
                     new String[] {"Default", "30 FPS", "40 FPS", "60 FPS", "Unlocked"},
                     new String[] {"30", "40", "60", "0"}),
+            new GraphicsSetting("Fast loading screens",
+                    "Loading screens run without the frame limit (on by default). Turn off to "
+                            + "compare load times",
+                    new String[] {"gta4_unlock_loading_fps"},
+                    new String[] {"Default", "On", "Off"},
+                    new String[] {"true", "false"}),
+            new GraphicsSetting("Skip intro",
+                    "Skip the legal and logo screens at startup",
+                    new String[] {"gta4_skip_intro"},
+                    new String[] {"Default", "Off", "On"},
+                    new String[] {"false", "true"}),
+            new GraphicsSetting("Quick throw",
+                    "Controller: while aiming, press this button to throw a grenade or molotov "
+                            + "and swap back to your gun. Hold it longer for a stronger throw",
+                    new String[] {"gta4_quick_throw"},
+                    new String[] {"Default", "Off", "D-pad down", "D-pad up", "LB", "RB"},
+                    new String[] {"off", "dpad_down", "dpad_up", "lb", "rb"}),
+            new GraphicsSetting("Button prompts",
+                    "Which controller's buttons the game shows. Auto follows the controller "
+                            + "connected at start",
+                    new String[] {"gta4_button_prompts"},
+                    new String[] {"Default", "Auto", "Xbox 360", "PlayStation 3", "PlayStation 4",
+                            "PlayStation 5", "Switch"},
+                    new String[] {"auto", "xbox360", "ps3", "ps4", "ps5", "switch"}),
+            new GraphicsSetting("Hold to sprint",
+                    "Controller: hold A to sprint instead of tapping it (on foot)",
+                    new String[] {"gta4_hold_to_sprint"},
+                    new String[] {"Default", "Off", "On"},
+                    new String[] {"false", "true"}),
+            new GraphicsSetting("Health regen",
+                    "After 5 seconds without damage, health slowly refills: to half the bar "
+                            + "(like GTA V) or to full. Off in multiplayer",
+                    new String[] {"gta4_health_regen"},
+                    new String[] {"Default", "Off", "Half bar", "Full bar"},
+                    new String[] {"off", "half", "full"}),
+            new GraphicsSetting("Performance report",
+                    "Logs what slowed down long frames, at a small CPU cost. Play (Debug Log) "
+                            + "always turns it on",
+                    new String[] {"gta4_long_frame_report_ms"},
+                    new String[] {"Default", "Off", "On"},
+                    new String[] {"0", "70"}),
+            new GraphicsSetting("Texture streaming",
+                    "Smooth spreads new textures over a few frames when entering an area: no "
+                            + "freeze, but objects appear a moment later",
+                    new String[] {"gta4_native_texture_create_budget_ms"},
+                    new String[] {"Default", "All at once", "Smooth"},
+                    new String[] {"0", "8"}),
+            new GraphicsSetting("Frame timing",
+                    "Smoother shows nearly every frame on time (less judder) at about 8 ms more "
+                            + "input delay on a 120 Hz screen",
+                    new String[] {"present_extra_refresh_lead"},
+                    new String[] {"Default", "Standard", "Smoother"},
+                    new String[] {"false", "true"}),
             new GraphicsSetting("Draw distance", "Mostly costs CPU time",
                     new String[] {"gta4_draw_distance_scale"},
                     new String[] {"Default", "60%", "80%", "100% (console)", "120%"},
@@ -656,6 +709,17 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_motion_blur"},
                     new String[] {"Default", "On", "Off"},
                     new String[] {"true", "false"}),
+            // The settings remove the effect, so "On" (the stock look) is false.
+            new GraphicsSetting("Colour filter",
+                    "The game's grey, washed-out colour grade. Off gives clearer, more "
+                            + "saturated colours. No performance change",
+                    new String[] {"gta4_disable_color_filter"},
+                    new String[] {"Default", "On", "Off"},
+                    new String[] {"false", "true"}),
+            new GraphicsSetting("Bloom", "The glow around lights and the sky. No performance change",
+                    new String[] {"gta4_disable_bloom"},
+                    new String[] {"Default", "On", "Off"},
+                    new String[] {"false", "true"}),
             new GraphicsSetting("Reflection anti-aliasing", "Off saves GPU time",
                     new String[] {"gta4_reflection_aa"},
                     new String[] {"Default", "Off", "Original"},
@@ -1736,7 +1800,8 @@ public class LauncherActivity extends Activity {
     // Experimental speed settings, kept by the launcher and passed to the game
     // as arguments when it starts (LibertyActivity.applyPerformanceTestArguments).
     private static final String PERF_PREFERENCES = "performance_test";
-    private static final String PERF_SHADOWS_OFF = "sun_shadows_off";
+    private static final String PERF_SHADOWS_OFF = "sun_shadows_off";  // older builds' checkbox
+    private static final String PERF_SHADOW_INTERVAL = "sun_shadow_interval";
     private static final String PERF_HALF_DRAW_DISTANCE = "half_draw_distance";
     private static final String PERF_GPU_TURBO = "gpu_turbo";
     private static final String PERF_SUSTAINED = "sustained_performance";
@@ -1744,6 +1809,13 @@ public class LauncherActivity extends Activity {
     private static final String PERF_SAFE_MODE = "safe_mode";
     private static final String PERF_WATER_REFLECTIONS = "water_reflection_interval";
     private static final String PERF_OTHER_REFLECTIONS = "other_reflection_interval";
+
+    /** Sun shadows: 1 on, 0 off. Every 2nd/3rd frame made shadows jump (the
+     *  map follows the camera), so a saved 2 or 3 now means on. */
+    private int shadowInterval(android.content.SharedPreferences perf) {
+        if (perf.getBoolean(PERF_SHADOWS_OFF, false)) return 0;
+        return perf.getInt(PERF_SHADOW_INTERVAL, 1) == 0 ? 0 : 1;
+    }
 
     private android.content.SharedPreferences perfTestPreferences() {
         return getSharedPreferences(PERF_PREFERENCES, Context.MODE_PRIVATE);
@@ -1780,10 +1852,6 @@ public class LauncherActivity extends Activity {
                 "Fixed half draw distance; the dynamic draw distance is turned off.",
                 perf.getBoolean(PERF_HALF_DRAW_DISTANCE, false));
         panel.addView(drawDistance, matchWrap(dp(10)));
-        android.widget.CheckBox shadows = styledCheck("Sun shadows off",
-                "Nothing casts a sun shadow; the shadow map is not drawn.",
-                perf.getBoolean(PERF_SHADOWS_OFF, false));
-        panel.addView(shadows, matchWrap(dp(4)));
         android.widget.CheckBox turbo = styledCheck("GPU turbo",
                 "Keeps the Adreno GPU at its highest clock. More heat and battery use.",
                 perf.getBoolean(PERF_GPU_TURBO, false));
@@ -1804,6 +1872,10 @@ public class LauncherActivity extends Activity {
                 perf.getBoolean(PERF_SAFE_MODE, false));
         panel.addView(safeMode, matchWrap(dp(4)));
 
+        android.widget.CheckBox shadows = styledCheck("Sun shadows off",
+                "Nothing casts a sun shadow; saves about 7 ms of game thread time a frame.",
+                shadowInterval(perf) == 0);
+        panel.addView(shadows, matchWrap(dp(4)));
         RadioGroup water = intervalChoice(panel, "Water reflections",
                 perf.getInt(PERF_WATER_REFLECTIONS, 1), 1000);
         RadioGroup other = intervalChoice(panel, "Other reflections (cars, windows)",
@@ -1832,7 +1904,8 @@ public class LauncherActivity extends Activity {
         save.setOnClickListener(v -> {
             perf.edit()
                     .putBoolean(PERF_HALF_DRAW_DISTANCE, drawDistance.isChecked())
-                    .putBoolean(PERF_SHADOWS_OFF, shadows.isChecked())
+                    .putBoolean(PERF_SHADOWS_OFF, false)
+                    .putInt(PERF_SHADOW_INTERVAL, shadows.isChecked() ? 0 : 1)
                     .putBoolean(PERF_GPU_TURBO, turbo.isChecked())
                     .putBoolean(PERF_SUSTAINED, sustained.isChecked())
                     .putBoolean(PERF_THERMAL_GUARD, thermalGuard.isChecked())
@@ -1932,7 +2005,8 @@ public class LauncherActivity extends Activity {
                 Intent intent = new Intent(this, LibertyActivity.class);
                 if (debugLog) intent.putExtra(LibertyActivity.EXTRA_DEBUG_LOG, true);
                 android.content.SharedPreferences perf = perfTestPreferences();
-                intent.putExtra(LibertyActivity.EXTRA_SHADOWS_OFF, perf.getBoolean(PERF_SHADOWS_OFF, false));
+                intent.putExtra(LibertyActivity.EXTRA_SHADOWS_OFF, false);
+                intent.putExtra(LibertyActivity.EXTRA_SHADOW_INTERVAL, shadowInterval(perf));
                 intent.putExtra(LibertyActivity.EXTRA_HALF_DRAW_DISTANCE,
                         perf.getBoolean(PERF_HALF_DRAW_DISTANCE, false));
                 intent.putExtra(LibertyActivity.EXTRA_GPU_TURBO, perf.getBoolean(PERF_GPU_TURBO, false));
@@ -2032,8 +2106,15 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    /** Original menu sounds (assets/sounds): move, select and back. */
+    /**
+     * Original menu sounds (assets/sounds): move, select and back. Off: the
+     * launcher is silent (nothing is loaded, so playSound does nothing; the
+     * system click sound stays disabled by installSoundHooks).
+     */
+    private static final boolean MENU_SOUNDS = false;
+
     private void loadSounds() {
+        if (!MENU_SOUNDS) return;
         try {
             mSounds = new android.media.SoundPool.Builder()
                     .setMaxStreams(4)

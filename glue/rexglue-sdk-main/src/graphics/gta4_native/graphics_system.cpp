@@ -6,8 +6,13 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <pthread.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+#include <cstdio>
 #endif
 #include "native_pipeline_stats.h"
+#include "native_astc_transcode.h"
 #include "native_gpu_counters.h"
 #include "native_spirv_descriptor_remap.h"
 #include "native_bc_decode.h"
@@ -116,6 +121,7 @@ inline T RexRelaxedLoad(T& target) {
 #include <rex/system/function_dispatcher.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/image_decode.h>
+#include <rex/ui/vulkan/mem_alloc.h>
 #include <rex/ui/vulkan/provider.h>
 #include <rex/ui/vulkan/submission_tracker.h>
 #include <rex/ui/vulkan/util.h>
@@ -271,6 +277,23 @@ REXCVAR_DEFINE_BOOL(gta4_native_ubo_shared_constants, true, "GTA IV/Graphics/Nat
 REXCVAR_DEFINE_BOOL(gta4_native_gpu_detile, true, "GTA IV/Graphics/Native Renderer",
                     "Capture textures as raw guest bytes and untile/byte-swap them on the GPU "
                     "(compute) instead of on the capturing title thread");
+REXCVAR_DEFINE_UINT32(gta4_native_texture_create_budget_ms, 0, "GTA IV/Graphics/Native Renderer",
+                      "Most milliseconds per frame the recorder spends creating new streamed "
+                      "texture images (0 = no limit). Entering a new area creates ~400 at once "
+                      "(~70 ms on Mali); with a budget the rest are created on the next frames "
+                      "and draws using them appear a few frames later instead of a freeze")
+    .range(0, 100);
+REXCVAR_DEFINE_BOOL(gta4_native_gpu_dxt1_astc, true, "GTA IV/Graphics/Native Renderer",
+                    "With gta4_native_gpu_detile and DXT1-as-ASTC: rewrite DXT1 blocks as ASTC in "
+                    "the GPU detile shader instead of on the capturing title thread");
+REXCVAR_DEFINE_BOOL(gta4_unlock_loading_fps, true, "GTA IV/Graphics/Display",
+                    "Lift the frame limit while a loading screen is up: the loading screen is "
+                    "drawn as fast as the display allows, in case loading advances per drawn "
+                    "frame (as on the PC version, where frame limiters slow loading)");
+REXCVAR_DEFINE_BOOL(gta4_native_gpu_dxt_decode, true, "GTA IV/Graphics/Native Renderer",
+                    "With gta4_native_gpu_detile on GPUs without BC sampling: decode DXT3/DXT5 "
+                    "textures to RGBA8 in the GPU detile shader instead of on the capturing "
+                    "title thread");
 REXCVAR_DEFINE_BOOL(gta4_native_gpu_detile_validate, false, "GTA IV/Diagnostics",
                     "Also convert GPU-detiled textures on the CPU and compare the results once "
                     "the frame has completed");
@@ -558,6 +581,19 @@ REXCVAR_DEFINE_BOOL(gta4_native_reuse_lighting_passes, true, "GTA IV/Graphics/Na
                     "Keep compatible stencil-only light setup draws inside the active lighting pass");
 REXCVAR_DEFINE_BOOL(gta4_native_batch_texture_uploads, true, "GTA IV/Graphics/Native Renderer",
                     "Batch independent texture uploads before publishing the frame's draw bindings");
+REXCVAR_DEFINE_UINT32(gta4_long_frame_report_ms, 0, "GTA IV/Diagnostics",
+                      "Log what each thread did during any title frame longer than this many "
+                      "milliseconds (pipelines, textures, render-thread wait); 0 turns it off, "
+                      "including the timing it needs (Play (Debug Log) sets 70)")
+    .range(0, 10000);
+REXCVAR_DEFINE_BOOL(gta4_native_dxt1_astc, true, "GTA IV/Graphics/Native Renderer",
+                    "On GPUs without BC textures (Mali): store DXT1 textures as ASTC 4x4 "
+                    "(8 bits per pixel, no CPU decode) instead of A1R5G5B5/RGBA8. A startup "
+                    "self-test turns it off if the transcoder does not match")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gta4_native_texture_suballocation, true, "GTA IV/Graphics/Native Renderer",
+                    "Place CPU-uploaded textures in shared memory blocks (VMA) instead of one "
+                    "driver allocation per texture; cuts texture-streaming hitches");
 REXCVAR_DEFINE_BOOL(gta4_validate_native_hot_caches, false, "GTA IV/Diagnostics",
                     "Cross-check incremental resource protection and constant uploads against original inputs");
 REXCVAR_DEFINE_BOOL(gta4_profile_native_detailed_gpu, true, "GTA IV/Diagnostics",
@@ -602,6 +638,13 @@ REXCVAR_DEFINE_UINT32(
 REXCVAR_DEFINE_UINT32(
     gta4_native_texture_memory_limit_mb, 0, "GTA IV/Graphics/Native Renderer",
     "Optional native texture heap budget cap in MiB (0 uses the Vulkan driver budget)");
+REXCVAR_DEFINE_BOOL(gta4_disable_color_filter, false, "GTA IV/Graphics/Post-Processing",
+                    "Remove the grey/brown colour grade of the final composite: no desaturation, "
+                    "contrast curve, colour tint or dark-area colour shift (exposure and "
+                    "brightness adaptation are kept)");
+REXCVAR_DEFINE_BOOL(gta4_disable_bloom, false, "GTA IV/Graphics/Post-Processing",
+                    "Remove the bloom glow from the final composite (its strength becomes 0; "
+                    "the bloom passes still run, so this is not a performance setting)");
 
 namespace rex::graphics::gta4_native {
 namespace {
@@ -726,6 +769,7 @@ std::atomic<uint64_t> g_repeated_clears_skipped{0};
 std::atomic<uint64_t> g_water_reflections_skipped{0};
 std::atomic<uint64_t> g_water_reflection_draws_culled{0};
 std::atomic<uint64_t> g_shadow_draws_culled{0};
+std::atomic<uint64_t> g_shadow_commands_skipped{0};
 
 std::atomic<uint64_t> g_lazy_resolves_skipped{0};
 // Surface materializations by trigger (draw, clear, resolve clear, other) and
@@ -770,16 +814,23 @@ namespace transition = rex::diagnostics::gta4_transition;
 // The diagnostics policy is configured once at startup and never changes, but
 // asking it is a call into the runtime library; the recorder asks dozens of
 // times per draw. Cached once the policy is configured.
-bool CachedDiagnosticsEnabled(rex::diagnostics::Category category) noexcept {
-  static std::atomic<uint32_t> cached_mask{0};  // bit 31: cached
-  uint32_t mask = cached_mask.load(std::memory_order_relaxed);
-  if (!(mask & 0x80000000u)) [[unlikely]] {
-    if (!rex::diagnostics::IsConfigured()) return rex::diagnostics::IsEnabled(category);
-    mask = 0x80000000u;
-    for (uint32_t i = 0; i < uint32_t(rex::diagnostics::Category::kCount) && i < 31; ++i)
-      if (rex::diagnostics::IsEnabled(rex::diagnostics::Category(i))) mask |= 1u << i;
-    cached_mask.store(mask, std::memory_order_relaxed);
-  }
+// The fast path is inlined at every call site (a simpleperf profile showed the
+// out-of-line call itself at ~1% of the title and recorder threads); filling
+// the mask stays out of line.
+std::atomic<uint32_t> g_cached_diagnostics_mask{0};  // bit 31: cached
+[[gnu::noinline]] bool CachedDiagnosticsEnabledSlow(
+    rex::diagnostics::Category category) noexcept {
+  if (!rex::diagnostics::IsConfigured()) return rex::diagnostics::IsEnabled(category);
+  uint32_t mask = 0x80000000u;
+  for (uint32_t i = 0; i < uint32_t(rex::diagnostics::Category::kCount) && i < 31; ++i)
+    if (rex::diagnostics::IsEnabled(rex::diagnostics::Category(i))) mask |= 1u << i;
+  g_cached_diagnostics_mask.store(mask, std::memory_order_relaxed);
+  return (mask >> uint32_t(category)) & 1u;
+}
+[[gnu::always_inline]] inline bool CachedDiagnosticsEnabled(
+    rex::diagnostics::Category category) noexcept {
+  const uint32_t mask = g_cached_diagnostics_mask.load(std::memory_order_relaxed);
+  if (!(mask & 0x80000000u)) [[unlikely]] return CachedDiagnosticsEnabledSlow(category);
   return (mask >> uint32_t(category)) & 1u;
 }
 namespace gpu_flight = rex::diagnostics::gpu_flight;
@@ -2769,6 +2820,45 @@ uint32_t LoadGuestWord(const std::vector<uint8_t>& bytes, size_t offset) {
   return LoadGuestWord(std::span<const uint8_t>(bytes), offset);
 }
 
+// The final composite shaders (rage_postfx and its DOF, motion-blur and TLAD
+// film-grain variants) read four consecutive pixel constants: ToneMapParams
+// (x bloom threshold, y adaptation, z bloom strength), deSatContrastGamma
+// (x saturation, z contrast exponent + 1), ColorCorrect (xyz tint, doubled in
+// the shader) and ColorShift (xyz dark-area tint, w its luminance scale). The
+// first register differs per compiled variant; from the recovered sources in
+// LibertyRecompLib/shader_overrides (manifest hashes). 0 = not a composite.
+constexpr uint32_t PostFxGradeBaseRegister(uint64_t pixel_shader_hash) {
+  switch (pixel_shader_hash) {
+    case 0xF6AEB9A606561C54ull:
+      return 209;
+    case 0x2EAEDEB9125948C2ull:
+    case 0x53906ADBE74441C6ull:
+    case 0x54FABC991DB485C8ull:
+    case 0x5D2A71133DA823F7ull:
+    case 0x67C1FB770BB55E69ull:
+    case 0x7756A65D296806FFull:
+    case 0x79044EA1461439CAull:
+    case 0x9568A3A7BD3CDE18ull:
+    case 0x9649029E1999BEA9ull:
+    case 0xCC0C2F3146CCC96Eull:
+      return 212;
+    case 0x069287E9B706AA14ull:
+    case 0x6533D90E6317B046ull:
+    case 0x8F2ECB251AE7FE9Aull:
+    case 0x94CC5AF0E2FF5B08ull:
+    case 0xB44879A571332324ull:
+    case 0xC5D3E7806E478A16ull:
+    case 0xD3B2B2125BC24911ull:
+    case 0xE4AF188ACBDA7362ull:
+    case 0xE51D9DD95A333D92ull:
+    case 0xEE75C9F6AA1AB16Aull:
+    case 0xFE2FC0894C018D11ull:
+      return 217;
+    default:
+      return 0;
+  }
+}
+
 std::optional<uint32_t> DeferredLocalLightConstantBase(std::string_view vertex_shader_filename) {
   if (vertex_shader_filename.find("deferred_lighting_vs1.bin") != std::string_view::npos ||
       vertex_shader_filename.find("deferred_lighting_vs3.bin") != std::string_view::npos ||
@@ -2955,6 +3045,132 @@ std::atomic<bool> g_decode_dxt_textures{false};
 // With DXT decoding: DXT1 goes to 16-bit A1R5G5B5 (enough for its 5:6:5
 // colors and 1-bit alpha) instead of R8G8B8A8 when the GPU can sample it.
 std::atomic<bool> g_decode_dxt1_to_a1r5g5b5{false};
+// With DXT decoding: DXT1 blocks are transcoded 1:1 to ASTC 4x4
+// (native_astc_transcode.h) instead of being decoded to pixels. Takes
+// priority over A1R5G5B5. Set only if the device enabled ASTC LDR, the format
+// is sampleable and the transcoder passed its self-test.
+std::atomic<bool> g_transcode_dxt1_to_astc{false};
+// GPU block conversions in texture_detile_cs.glsl: [0] DXT1 -> ASTC, [1] DXT2-5
+// -> R8G8B8A8. The first kGpuConversionChecks textures of each kind per session
+// are also converted on the CPU and compared once their frame has completed; a
+// mismatch turns that kind off (CPU conversion) for the rest of the session.
+constexpr uint32_t kGpuConversionChecks = 32;
+std::array<std::atomic<uint32_t>, 2> g_gpu_conversion_checks_started{};
+std::array<std::atomic<uint32_t>, 2> g_gpu_conversion_checks_passed{};
+std::array<std::atomic<bool>, 2> g_gpu_conversion_failed{};
+
+// Texture images created for guest data per format family since the last
+// report (DXT1, DXT2/3, DXT4/5, everything else), with the GPU memory they
+// occupy, so the share of each format is known before more of them get
+// transcoded. (Counting captures instead counted the same texture over and
+// over and gave meaningless totals.)
+struct TextureFormatStats {
+  std::array<std::atomic<uint64_t>, 4> count{};
+  std::array<std::atomic<uint64_t>, 4> bytes{};
+};
+TextureFormatStats g_texture_format_stats;
+
+// Long-frame report (gta4_long_frame_report_ms): work done on each thread since
+// the previous presented title frame, in host ticks. Writers add with relaxed
+// atomics; the render worker exchanges them to zero at every present, so one
+// report covers exactly one title-frame interval. The cost is a clock read
+// around uncached texture captures, conversions, texture image allocations and
+// shader registrations (g_long_frame_timing: only while the report is on) and
+// one per recorded frame.
+// Whether the per-operation timing above runs: follows gta4_long_frame_report_ms
+// (set by the render worker at every present).
+std::atomic<bool> g_long_frame_timing{false};
+struct LongFrameCounters {
+  std::atomic<uint64_t> recorder_ticks{0};
+  std::atomic<uint64_t> recorder_frames{0};
+  std::atomic<uint64_t> pipeline_creates{0};
+  std::atomic<uint64_t> pipeline_compile_ticks{0};
+  std::atomic<uint64_t> pipeline_wait_ticks{0};
+  std::atomic<uint64_t> texture_allocations{0};
+  std::atomic<uint64_t> texture_allocation_ticks{0};
+  std::atomic<uint64_t> textures_deferred{0};
+  std::atomic<uint64_t> texture_captures{0};
+  std::atomic<uint64_t> texture_capture_ticks{0};
+  // Of those captures: the ones decoded on the CPU (DXT on Mali), and the time
+  // of the detile/convert/decode loop alone (the rest is lookup and setup).
+  std::atomic<uint64_t> texture_captures_decoded{0};
+  std::atomic<uint64_t> texture_convert_ticks{0};
+  // The same time by kind (pixel decode, DXT1 -> ASTC, block copy) and by
+  // subresource size (< 1024 blocks, < 4096, larger).
+  std::array<std::atomic<uint64_t>, 3> texture_convert_kind_ticks{};
+  std::array<std::atomic<uint64_t>, 3> texture_convert_size_ticks{};
+  // Recorder (PublishFrame -> ClearGuestOutput callback) phases. The time not
+  // in any phase is the presenter's own work around the callback (image
+  // acquire / present).
+  std::atomic<uint64_t> rt_setup_ticks{0};
+  std::atomic<uint64_t> rt_completion_ticks{0};  // includes rt_gpu_wait_ticks
+  std::atomic<uint64_t> rt_gpu_wait_ticks{0};    // fence waits for earlier frames
+  std::atomic<uint64_t> rt_texture_ticks{0};
+  std::atomic<uint64_t> rt_record_ticks{0};
+  std::atomic<uint64_t> rt_finish_ticks{0};      // end, acquire, submit
+  // Title thread blocked because the render queue was full.
+  std::atomic<uint64_t> title_queue_waits{0};
+  std::atomic<uint64_t> title_queue_wait_ticks{0};
+  // Guest shader registration (translation to SPIR-V) on the render worker.
+  std::atomic<uint64_t> shader_registrations{0};
+  std::atomic<uint64_t> shader_registration_ticks{0};
+  // Thread ids for per-thread CPU time (0 = not seen yet).
+  std::atomic<int32_t> title_tid{0};
+  std::atomic<int32_t> render_tid{0};
+};
+LongFrameCounters g_long_frame;
+
+// Guest file reads since the previous call (src/kernel/xboxkrnl/xboxkrnl_io.cpp,
+// exported from rexruntime): count, bytes, total service time and the slowest
+// single read, in nanoseconds.
+extern "C" void rex_io_take_read_totals(uint64_t* reads, uint64_t* bytes, uint64_t* service_ns,
+                                        uint64_t* slowest_ns);
+
+#if defined(__ANDROID__)
+// On-CPU time of another thread of this process (Linux per-thread
+// CPUCLOCK_SCHED clock id), in nanoseconds; 0 if unavailable.
+uint64_t LongFrameThreadCpuNs(int32_t tid) {
+  if (tid <= 0) return 0;
+  const clockid_t clock = clockid_t((~unsigned(tid) << 3) | 6u);
+  timespec time{};
+  if (clock_gettime(clock, &time) != 0) return 0;
+  return uint64_t(time.tv_sec) * 1000000000ull + uint64_t(time.tv_nsec);
+}
+
+// First integer in a small sysfs/procfs file, or -1.
+long long LongFrameReadNumber(const char* path) {
+  long long value = -1;
+  if (FILE* file = std::fopen(path, "r")) {
+    if (std::fscanf(file, "%lld", &value) != 1) value = -1;
+    std::fclose(file);
+  }
+  return value;
+}
+
+// CPU a thread last ran on (/proc/self/task/<tid>/stat field 39), or -1.
+int LongFrameLastCpu(int32_t tid) {
+  if (tid <= 0) return -1;
+  char path[64];
+  std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", int(tid));
+  FILE* file = std::fopen(path, "r");
+  if (!file) return -1;
+  char buffer[1024];
+  const size_t size = std::fread(buffer, 1, sizeof(buffer) - 1, file);
+  std::fclose(file);
+  buffer[size] = '\0';
+  // Fields after the ")" that ends the thread name start at field 3.
+  const char* p = std::strrchr(buffer, ')');
+  if (!p) return -1;
+  int field = 2;
+  for (++p; *p; ++p) {
+    if (*p == ' ') {
+      ++field;
+      if (field == 39) return std::atoi(p + 1);
+    }
+  }
+  return -1;
+}
+#endif
 
 bool IsDecodedDxtFormat(xenos::TextureFormat base_format) {
   return g_decode_dxt_textures.load(std::memory_order_relaxed) &&
@@ -2977,17 +3193,35 @@ void ConfigureDxtDecoding(const ui::vulkan::VulkanDevice* vulkan_device) {
                          format_usable(VK_FORMAT_BC2_UNORM_BLOCK) &&
                          format_usable(VK_FORMAT_BC3_UNORM_BLOCK);
   const bool dxt1_16bit = !supported && format_usable(VK_FORMAT_A1R5G5B5_UNORM_PACK16);
+  bool dxt1_astc = false;
+  if (!supported && REXCVAR_GET(gta4_native_dxt1_astc)) {
+    const bool device_astc = vulkan_device->properties().textureCompressionASTC_LDR;
+    const bool format_astc = format_usable(VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
+    const uint32_t self_test = device_astc && format_astc ? astc::Bc1ToAstcSelfTest() : 0;
+    dxt1_astc = device_astc && format_astc && self_test == 0;
+    REXLOG_WARN("gta4-native-astc: dxt1-astc={} device-astc-ldr={} astc4x4-sampleable={} "
+                "self-test={}",
+                dxt1_astc, device_astc, format_astc,
+                !(device_astc && format_astc) ? "skipped"
+                : self_test == 0              ? "passed"
+                                              : fmt::format("FAILED at {}", self_test));
+  }
   g_decode_dxt_textures.store(!supported, std::memory_order_relaxed);
-  g_decode_dxt1_to_a1r5g5b5.store(dxt1_16bit, std::memory_order_relaxed);
+  g_decode_dxt1_to_a1r5g5b5.store(dxt1_16bit && !dxt1_astc, std::memory_order_relaxed);
+  g_transcode_dxt1_to_astc.store(dxt1_astc, std::memory_order_relaxed);
   if (!supported) {
     REXLOG_WARN("gta4-native: the GPU cannot sample BC1/BC2/BC3; DXT textures are decoded on the "
                 "CPU (DXT1 to {}, DXT3/DXT5 to R8G8B8A8)",
-                dxt1_16bit ? "A1R5G5B5" : "R8G8B8A8");
+                dxt1_astc ? "ASTC 4x4" : dxt1_16bit ? "A1R5G5B5" : "R8G8B8A8");
   }
 }
 
 VkFormat ConvertTextureFormat(xenos::TextureFormat format) {
   if (IsDecodedDxtFormat(GetBaseFormat(format))) {
+    if (GetBaseFormat(format) == xenos::TextureFormat::k_DXT1 &&
+        g_transcode_dxt1_to_astc.load(std::memory_order_relaxed)) {
+      return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+    }
     return GetBaseFormat(format) == xenos::TextureFormat::k_DXT1 &&
                    g_decode_dxt1_to_a1r5g5b5.load(std::memory_order_relaxed)
                ? VK_FORMAT_A1R5G5B5_UNORM_PACK16
@@ -4010,6 +4244,10 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
       CoalesceStateCommand(title_command, title_command_size)) {
     return true;
   }
+  if (!phone_envelope && !tv_envelope && !fire_envelope && !profile_transport &&
+      SkipShadowCapture(title_command, title_command_size)) {
+    return true;
+  }
   auto native_command_owner = native_command_pool_.Make();
   NativeCommand& native_command = *native_command_owner;
   if (!ValidateAndCopyCommand(title_command, title_command_size, native_command)) {
@@ -4075,10 +4313,19 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     std::unique_lock lock = LockWithSpin(render_mutex_);
     const uint64_t queue_lock_end = profile_transport ? profile::CpuTick() : 0;
     producer_waiting_ = render_queue_.size() >= kMaximumQueuedCommands || queued_title_presents_ >= MaxQueuedTitlePresents();
+    const bool long_frame_blocked = producer_waiting_;
+    const uint64_t long_frame_wait_begin =
+        long_frame_blocked ? rex::chrono::Clock::QueryHostTickCount() : 0;
     render_condition_.wait(lock, [this]() {
       return !render_worker_running_ ||
              (render_queue_.size() < kMaximumQueuedCommands && queued_title_presents_ < MaxQueuedTitlePresents());
     });
+    if (long_frame_blocked) {
+      g_long_frame.title_queue_wait_ticks.fetch_add(
+          rex::chrono::Clock::QueryHostTickCount() - long_frame_wait_begin,
+          std::memory_order_relaxed);
+      g_long_frame.title_queue_waits.fetch_add(1, std::memory_order_relaxed);
+    }
     const uint64_t backpressure_end = profile_transport ? profile::CpuTick() : 0;
     producer_waiting_ = false;
     if (!render_worker_running_) {
@@ -4124,6 +4371,13 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     }
   }
   if (wake_worker) render_condition_.notify_one();
+#if defined(__ANDROID__)
+  if (title_header.type == CommandType::kPresent) {
+    // The thread that presents is the title render thread (long-frame report).
+    static thread_local const int32_t long_frame_tid = int32_t(gettid());
+    g_long_frame.title_tid.store(long_frame_tid, std::memory_order_relaxed);
+  }
+#endif
   if (title_header.type == CommandType::kPresent &&
       REXCVAR_GET(gta4_native_frame_complete_signal) == 2 &&
       title_command_size >= sizeof(PresentCommand)) {
@@ -4287,10 +4541,19 @@ bool Gta4NativeGraphicsSystem::ExecuteTitleCommand(uint32_t title_id, uint32_t a
   {
     std::unique_lock lock = LockWithSpin(render_mutex_);
     producer_waiting_ = render_queue_.size() >= kMaximumQueuedCommands || queued_title_presents_ >= MaxQueuedTitlePresents();
+    const bool long_frame_blocked = producer_waiting_;
+    const uint64_t long_frame_wait_begin =
+        long_frame_blocked ? rex::chrono::Clock::QueryHostTickCount() : 0;
     render_condition_.wait(lock, [this]() {
       return !render_worker_running_ ||
              (render_queue_.size() < kMaximumQueuedCommands && queued_title_presents_ < MaxQueuedTitlePresents());
     });
+    if (long_frame_blocked) {
+      g_long_frame.title_queue_wait_ticks.fetch_add(
+          rex::chrono::Clock::QueryHostTickCount() - long_frame_wait_begin,
+          std::memory_order_relaxed);
+      g_long_frame.title_queue_waits.fetch_add(1, std::memory_order_relaxed);
+    }
     producer_waiting_ = false;
     if (!render_worker_running_) {
       return false;
@@ -4435,6 +4698,64 @@ Gta4NativeGraphicsSystem::DecodeFixedFunctionState(std::span<const uint8_t> devi
       LoadGuestWord(device_snapshot, kPackedWindowOffset));
   state.scissor = packed_scissor.rectangle;
   return state;
+}
+
+bool Gta4NativeGraphicsSystem::SkipShadowCapture(const void* command, size_t command_size) {
+  // Off (0): the map's draws are left out every frame; its clear and resolve
+  // still run, so it holds the cleared value (no sun shadow).
+  const uint32_t interval = REXCVAR_GET(gta4_native_shadow_interval);
+  if (interval == 1 || command_size < sizeof(CommandHeader)) return false;
+  CommandHeader header;
+  std::memcpy(&header, command, sizeof(header));
+  if (header.type == CommandType::kPresent) {
+    ++producer_shadow_frame_;
+    return false;
+  }
+  const bool draw = header.type == CommandType::kDrawPrimitive ||
+                    header.type == CommandType::kDrawPrimitiveUp ||
+                    header.type == CommandType::kDrawIndexedPrimitive;
+  const bool off = interval == 0;
+  const bool skip_frame = off || producer_shadow_frame_ % interval != 0;
+  if (header.type == CommandType::kResolve) {
+    if (off || !skip_frame || !producer_shadow_depth_handle_ || command_size != sizeof(ResolveCommand))
+      return false;
+    const auto& resolve = *static_cast<const ResolveCommand*>(command);
+    // The shadow texture keeps the last rendered frame's map.
+    return resolve.source.handle == producer_shadow_depth_handle_;
+  }
+  if ((!draw && header.type != CommandType::kClear) || command_size != CommandSize(header.type))
+    return false;
+  const uint32_t device = CommandDevice(header.type, command);
+  const uint8_t* device_memory = device ? memory_->TranslateVirtual<const uint8_t*>(device) : nullptr;
+  if (!device_memory) return false;
+  const std::span<const uint8_t> device_state(device_memory, kGuestDeviceSize);
+  // The sun shadow map is the only depth-only target that is square and 512
+  // or larger (1280x1280 at the stock size); reflections are smaller.
+  if (LoadGuestWord(device_state, kRenderTargetOffset)) return false;
+  const uint32_t depth_handle = LoadGuestWord(device_state, kDepthStencilOffset);
+  if (!depth_handle) return false;
+  if (draw) {
+    if (depth_handle != producer_shadow_depth_handle_) {
+      const SurfaceDescriptor depth = CaptureSurfaceDescriptor(depth_handle);
+      if (depth.width < 512 || depth.width != depth.height) return false;
+      producer_shadow_depth_handle_ = depth_handle;
+    }
+  } else if (off || depth_handle != producer_shadow_depth_handle_) {
+    return false;  // clears always run when off
+  }
+  if (!skip_frame) return false;
+  // State set before this command stays in producer_pending_state_ and goes
+  // with the next captured one; only the constant dirty bits need carrying.
+  if (const NativeDirtyState* dirty_state = CommandDirtyState(header.type, command)) {
+    if (producer_skipped_dirty_device_ != device) {
+      if (producer_skipped_dirty_device_) return false;  // keep one device's bits
+      producer_skipped_dirty_device_ = device;
+    }
+    for (size_t word = 0; word < producer_skipped_dirty_.size(); ++word)
+      producer_skipped_dirty_[word] |= dirty_state->words[word];
+  }
+  g_shadow_commands_skipped.fetch_add(1, std::memory_order_relaxed);
+  return true;
 }
 
 bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_t command_size,
@@ -4901,7 +5222,9 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
     const bool capture_full_snapshot = state_transport == "snapshot" || compare_transport ||
                                        diagnostic_snapshot ||
                                        REXCVAR_GET(gta4_validate_native_dirty_snapshots);
-    const bool state_reported_clean = !dirty_state || !dirty_state->Any();
+    // Bits carried from skipped shadow draws (SkipShadowCapture) count too.
+    const bool state_reported_clean = (!dirty_state || !dirty_state->Any()) &&
+                                      producer_skipped_dirty_device_ != device;
 
     std::shared_ptr<const std::vector<uint8_t>> snapshot;
     if (capture_full_snapshot) {
@@ -4937,6 +5260,14 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       NativeDirtyWords dirty_words{};
       if (dirty_state) {
         dirty_words = dirty_state->words;
+      }
+      // Constants changed before shadow draws that were left out still have to
+      // reach the renderer: their dirty bits ride on this command.
+      if (producer_skipped_dirty_device_ == device) {
+        for (size_t word = 0; word < dirty_words.size(); ++word)
+          dirty_words[word] |= producer_skipped_dirty_[word];
+        producer_skipped_dirty_device_ = 0;
+        producer_skipped_dirty_ = {};
       }
       // The layout is constexpr: validate it once. The delta and its scratch
       // are producer members (command_capture_mutex_), reused across draws so
@@ -5516,7 +5847,20 @@ Gta4NativeGraphicsSystem::CaptureTextureResource(uint32_t handle,
     slot.handle = 0;
   }
   bool cacheable = false;
+  const bool long_frame_timing = g_long_frame_timing.load(std::memory_order_relaxed);
+  const uint64_t long_frame_capture_begin =
+      long_frame_timing ? rex::chrono::Clock::QueryHostTickCount() : 0;
   auto resource = CaptureTextureResourceUncached(handle, fetch, stage, cacheable);
+  if (long_frame_timing) {
+    g_long_frame.texture_capture_ticks.fetch_add(
+        rex::chrono::Clock::QueryHostTickCount() - long_frame_capture_begin,
+        std::memory_order_relaxed);
+  }
+  g_long_frame.texture_captures.fetch_add(1, std::memory_order_relaxed);
+  if (resource && !resource->gpu_produced &&
+      IsDecodedDxtFormat(GetBaseFormat(resource->info.format))) {
+    g_long_frame.texture_captures_decoded.fetch_add(1, std::memory_order_relaxed);
+  }
   if (cacheable && resource) {
     slot.handle = handle;
     slot.fetch = fetch_words;
@@ -5864,11 +6208,17 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
 
   const FormatInfo* guest_format_info = info.format_info();
   const xenos::TextureFormat base_format = GetBaseFormat(info.format);
-  const bool decode_dxt = IsDecodedDxtFormat(base_format);
+  // DXT1 -> ASTC 4x4: a block-to-block rewrite (8 -> 16 bytes per 4x4 block), so
+  // it uses the layout of a 16-byte 4x4 block format and no pixel expansion.
+  const bool transcode_dxt1_astc = base_format == xenos::TextureFormat::k_DXT1 &&
+                                   IsDecodedDxtFormat(base_format) &&
+                                   g_transcode_dxt1_to_astc.load(std::memory_order_relaxed);
+  const bool decode_dxt = IsDecodedDxtFormat(base_format) && !transcode_dxt1_astc;
   const bool decode_dxt1_16bit = decode_dxt && base_format == xenos::TextureFormat::k_DXT1 &&
                                  g_decode_dxt1_to_a1r5g5b5.load(std::memory_order_relaxed);
   const FormatInfo* host_format_info =
-      decode_dxt1_16bit ? FormatInfo::Get(uint32_t(xenos::TextureFormat::k_1_5_5_5))
+      transcode_dxt1_astc ? FormatInfo::Get(uint32_t(xenos::TextureFormat::k_DXT4_5))
+      : decode_dxt1_16bit ? FormatInfo::Get(uint32_t(xenos::TextureFormat::k_1_5_5_5))
       : decode_dxt     ? FormatInfo::Get(uint32_t(xenos::TextureFormat::k_8_8_8_8))
       : base_format == xenos::TextureFormat::k_DXT3A
           ? FormatInfo::Get(uint32_t(xenos::TextureFormat::k_DXT2_3))
@@ -5893,15 +6243,40 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
   // GPU detiling: plain block copies of 4-16 byte blocks (CopySwapBlock);
   // block-to-pixel and DXT3A conversions and font candidates (identified by
   // their converted bytes) stay on the CPU.
+  // DXT1 -> ASTC (8-byte blocks in, 16-byte blocks out) is a per-block rewrite
+  // the shader also does (flag bit 13), so the title thread only copies the
+  // raw bytes; on Mali it was most of the area-entry texture stall.
+  const bool gpu_astc = transcode_dxt1_astc && REXCVAR_GET(gta4_native_gpu_dxt1_astc) &&
+                        !g_gpu_conversion_failed[0].load(std::memory_order_relaxed) &&
+                        guest_bytes_per_block == 8 && host_bytes_per_block == 16;
+  // DXT2/3 and DXT4/5 decoded to RGBA8 (16-byte blocks in, 4x4 pixels out),
+  // flag bits 14-15.
+  const bool gpu_dxt_decode =
+      decode_dxt && !decode_dxt1_16bit &&
+      (base_format == xenos::TextureFormat::k_DXT2_3 ||
+       base_format == xenos::TextureFormat::k_DXT4_5) &&
+      REXCVAR_GET(gta4_native_gpu_dxt_decode) &&
+      !g_gpu_conversion_failed[1].load(std::memory_order_relaxed) &&
+      guest_bytes_per_block == 16 && host_bytes_per_block == 4;
   const bool gpu_detile =
       !t_force_cpu_texture_detile && REXCVAR_GET(gta4_native_gpu_detile) &&
       texture_detile_available_.load(std::memory_order_acquire) && !vector_font_candidate &&
       base_format != xenos::TextureFormat::k_CTX1 && base_format != xenos::TextureFormat::k_DXN &&
       base_format != xenos::TextureFormat::k_DXT5A &&
-      base_format != xenos::TextureFormat::k_DXT3A && !IsDecodedDxtFormat(base_format) &&
-      guest_bytes_per_block == host_bytes_per_block && host_bytes_per_block >= 4 &&
-      host_bytes_per_block <= 16;
-  const bool cpu_convert = !gpu_detile || REXCVAR_GET(gta4_native_gpu_detile_validate);
+      base_format != xenos::TextureFormat::k_DXT3A &&
+      (gpu_astc || gpu_dxt_decode || (!IsDecodedDxtFormat(base_format) &&
+                    guest_bytes_per_block == host_bytes_per_block && host_bytes_per_block >= 4 &&
+                    host_bytes_per_block <= 16));
+  // Self-check of the GPU block conversions (g_gpu_conversion_*).
+  const int gpu_conversion_kind = gpu_astc ? 0 : gpu_dxt_decode ? 1 : -1;
+  const bool gpu_conversion_check =
+      gpu_detile && gpu_conversion_kind >= 0 &&
+      g_gpu_conversion_checks_started[gpu_conversion_kind].load(std::memory_order_relaxed) <
+          kGpuConversionChecks &&
+      g_gpu_conversion_checks_started[gpu_conversion_kind].fetch_add(
+          1, std::memory_order_relaxed) < kGpuConversionChecks;
+  const bool cpu_convert =
+      !gpu_detile || gpu_conversion_check || REXCVAR_GET(gta4_native_gpu_detile_validate);
   std::vector<uint8_t> raw_payload;
   std::vector<NativeTextureResource::DetileJob> detile_jobs;
   size_t converted_size = 0;
@@ -6021,7 +6396,11 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
           job.pitch_h = guest_extent.block_pitch_h;
           job.pitch_v = guest_extent.block_pitch_v;
           job.flags = (info.is_tiled ? 1u : 0u) | (is_3d ? 2u : 0u) |
-                      ((uint32_t(info.endianness) & 3u) << 4) | (guest_bytes_per_block_log2 << 8);
+                      ((uint32_t(info.endianness) & 3u) << 4) | (guest_bytes_per_block_log2 << 8) |
+                      (gpu_astc ? 1u << 13 : 0u) |
+                      (gpu_dxt_decode
+                           ? (base_format == xenos::TextureFormat::k_DXT2_3 ? 1u : 2u) << 14
+                           : 0u);
           job.packed_x = packed_offset_x;
           job.packed_y = packed_offset_y;
           job.destination_pitch = host_extent.block_pitch_h;
@@ -6105,6 +6484,13 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
                                                           destination + destination_offset,
                                                           source_block, destination_pitch);
               }
+            } else if (transcode_dxt1_astc) {
+              const size_t destination_offset =
+                  host_slice_offset +
+                  size_t(block_y * host_extent.block_pitch_h + block_x) * host_bytes_per_block;
+              uint8_t bc1[8];
+              texture_conversion::CopySwapBlock(info.endianness, bc1, source_block, sizeof(bc1));
+              astc::TranscodeBc1BlockToAstc4x4(bc1, destination + destination_offset);
             } else if (base_format == xenos::TextureFormat::k_DXT3A) {
               const size_t destination_offset =
                   host_slice_offset +
@@ -6128,7 +6514,34 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
       // title thread works too and continues when every strip is done.
       NativeBcDecodePool& convert_pool = NativeBcDecodePool::Get();
       const uint64_t convert_blocks = uint64_t(copy_block_width) * copy_block_height * mip_depth;
-      if (convert_blocks >= 4096 && copy_block_height >= 8 && convert_pool.worker_count() > 0) {
+      // Work per block: decoding to pixels (DXT3/DXT5 to RGBA8, CTX1, DXN...)
+      // is expensive, the DXT1 -> ASTC rewrite moderate, a block copy cheap.
+      // Only subresources of 4096+ blocks (256x256) used to be split, so every
+      // smaller texture and every smaller mip was converted serially on the
+      // title thread while the workers idled (~0.5 ms per texture, 139 ms for
+      // 284 textures when entering a new area). Expensive work is now split
+      // from 512 blocks, the ASTC rewrite from 1024; copies keep 4096, where
+      // waking the workers would cost more than it saves.
+      const uint32_t convert_kind = convert_block_to_pixels ? 0 : transcode_dxt1_astc ? 1 : 2;
+      const uint64_t parallel_min_blocks = convert_kind == 0 ? 512 : convert_kind == 1 ? 1024 : 4096;
+      const uint32_t parallel_min_rows = convert_kind == 2 ? 8 : 4;
+      const uint32_t convert_size = convert_blocks < 1024 ? 0 : convert_blocks < 4096 ? 1 : 2;
+      const bool long_frame_timing = g_long_frame_timing.load(std::memory_order_relaxed);
+      const uint64_t long_frame_convert_begin =
+          long_frame_timing ? rex::chrono::Clock::QueryHostTickCount() : 0;
+      const auto long_frame_convert_record =
+          MakeScopeExit([long_frame_timing, long_frame_convert_begin, convert_kind, convert_size] {
+            if (!long_frame_timing) return;
+            const uint64_t ticks =
+                rex::chrono::Clock::QueryHostTickCount() - long_frame_convert_begin;
+            g_long_frame.texture_convert_ticks.fetch_add(ticks, std::memory_order_relaxed);
+            g_long_frame.texture_convert_kind_ticks[convert_kind].fetch_add(
+                ticks, std::memory_order_relaxed);
+            g_long_frame.texture_convert_size_ticks[convert_size].fetch_add(
+                ticks, std::memory_order_relaxed);
+          });
+      if (convert_blocks >= parallel_min_blocks && copy_block_height >= parallel_min_rows &&
+          convert_pool.worker_count() > 0) {
         const uint32_t strips =
             std::min<uint32_t>(copy_block_height / 2, uint32_t(convert_pool.worker_count() + 1) * 4);
         const uint32_t rows_per_strip = (copy_block_height + strips - 1) / strips;
@@ -7047,8 +7460,197 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
           // Hand the assembled frame to the recorder and start on the next.
           MarkFrameTimeline(present.submitted_frame, kTimelineWorkerPresent);
           const uint64_t handoff_wait_begin = profile::CpuTick();
+          const uint64_t long_frame_handoff_begin = rex::chrono::Clock::QueryHostTickCount();
           WaitForFrameRecorderIdle();
           pipeline_present_wait_ticks_ += profile::CpuTick() - handoff_wait_begin;
+          {
+            // Long-frame report. The interval between presents is the title
+            // frame time; handoff = this worker waiting for the recorder to
+            // finish the previous frame. The counters are drained on every
+            // present so each report covers exactly this interval. A long
+            // interval with little handoff, pipeline and texture time points
+            // at the title side (game code, streaming, I/O).
+            static uint64_t last_present_tick = 0;
+            const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+            const auto take = [](std::atomic<uint64_t>& counter) {
+              return counter.exchange(0, std::memory_order_relaxed);
+            };
+            const uint64_t recorder_ticks = take(g_long_frame.recorder_ticks);
+            const uint64_t recorder_frames = take(g_long_frame.recorder_frames);
+            const uint64_t pipeline_creates = take(g_long_frame.pipeline_creates);
+            const uint64_t pipeline_compile_ticks = take(g_long_frame.pipeline_compile_ticks);
+            const uint64_t pipeline_wait_ticks = take(g_long_frame.pipeline_wait_ticks);
+            const uint64_t texture_allocations = take(g_long_frame.texture_allocations);
+            const uint64_t texture_allocation_ticks = take(g_long_frame.texture_allocation_ticks);
+            const uint64_t textures_deferred = take(g_long_frame.textures_deferred);
+            const uint64_t texture_captures = take(g_long_frame.texture_captures);
+            const uint64_t texture_capture_ticks = take(g_long_frame.texture_capture_ticks);
+            const uint64_t texture_captures_decoded = take(g_long_frame.texture_captures_decoded);
+            const uint64_t texture_convert_ticks = take(g_long_frame.texture_convert_ticks);
+            uint64_t convert_kind_ticks[3], convert_size_ticks[3];
+            for (size_t i = 0; i < 3; ++i) {
+              convert_kind_ticks[i] = take(g_long_frame.texture_convert_kind_ticks[i]);
+              convert_size_ticks[i] = take(g_long_frame.texture_convert_size_ticks[i]);
+            }
+            const uint64_t rt_setup_ticks = take(g_long_frame.rt_setup_ticks);
+            const uint64_t rt_completion_ticks = take(g_long_frame.rt_completion_ticks);
+            const uint64_t rt_gpu_wait_ticks = take(g_long_frame.rt_gpu_wait_ticks);
+            const uint64_t rt_texture_ticks = take(g_long_frame.rt_texture_ticks);
+            const uint64_t rt_record_ticks = take(g_long_frame.rt_record_ticks);
+            const uint64_t rt_finish_ticks = take(g_long_frame.rt_finish_ticks);
+            const uint64_t title_queue_waits = take(g_long_frame.title_queue_waits);
+            const uint64_t title_queue_wait_ticks = take(g_long_frame.title_queue_wait_ticks);
+            const uint64_t shader_registrations = take(g_long_frame.shader_registrations);
+            const uint64_t shader_registration_ticks = take(g_long_frame.shader_registration_ticks);
+            uint64_t io_reads = 0, io_bytes = 0, io_service_ns = 0, io_slowest_ns = 0;
+            rex_io_take_read_totals(&io_reads, &io_bytes, &io_service_ns, &io_slowest_ns);
+#if defined(__ANDROID__)
+            // Per-thread on-CPU time and process page faults since the previous
+            // present. A thread whose wall time is far above its CPU time was
+            // blocked or not scheduled; major faults are pages read from storage.
+            static int32_t last_title_tid = 0, last_render_tid = 0;
+            static uint64_t last_title_cpu_ns = 0, last_render_cpu_ns = 0;
+            static long last_major_faults = -1, last_minor_faults = -1;
+            const int32_t title_tid = g_long_frame.title_tid.load(std::memory_order_relaxed);
+            const int32_t render_tid = g_long_frame.render_tid.load(std::memory_order_relaxed);
+            const uint64_t title_cpu_ns = LongFrameThreadCpuNs(title_tid);
+            const uint64_t render_cpu_ns = LongFrameThreadCpuNs(render_tid);
+            const bool title_cpu_valid = title_tid && title_tid == last_title_tid &&
+                                         title_cpu_ns >= last_title_cpu_ns && last_title_cpu_ns;
+            const bool render_cpu_valid = render_tid && render_tid == last_render_tid &&
+                                          render_cpu_ns >= last_render_cpu_ns && last_render_cpu_ns;
+            const double title_cpu_ms =
+                title_cpu_valid ? double(title_cpu_ns - last_title_cpu_ns) / 1e6 : -1.0;
+            const double render_cpu_ms =
+                render_cpu_valid ? double(render_cpu_ns - last_render_cpu_ns) / 1e6 : -1.0;
+            last_title_tid = title_tid;
+            last_render_tid = render_tid;
+            last_title_cpu_ns = title_cpu_ns;
+            last_render_cpu_ns = render_cpu_ns;
+            rusage usage{};
+            long major_faults = -1, minor_faults = -1;
+            if (getrusage(RUSAGE_SELF, &usage) == 0) {
+              if (last_major_faults >= 0) {
+                major_faults = usage.ru_majflt - last_major_faults;
+                minor_faults = usage.ru_minflt - last_minor_faults;
+              }
+              last_major_faults = usage.ru_majflt;
+              last_minor_faults = usage.ru_minflt;
+            }
+#endif
+            const uint32_t threshold_ms = REXCVAR_GET(gta4_long_frame_report_ms);
+            g_long_frame_timing.store(threshold_ms != 0, std::memory_order_relaxed);
+            if (threshold_ms && last_present_tick) {
+              const double ms_per_tick =
+                  1000.0 / double(rex::chrono::Clock::QueryHostTickFrequency());
+              const double interval_ms = double(now - last_present_tick) * ms_per_tick;
+              if (interval_ms >= double(threshold_ms)) {
+                REXLOG_WARN(
+                    "gta4-long-frame: frame={} interval={:.0f}ms handoff-wait={:.1f}ms "
+                    "render-thread={:.1f}ms/{}f pipelines-new={} pipeline-wait={:.1f}ms "
+                    "pipeline-compile={:.1f}ms textures-new={} texture-alloc={:.1f}ms "
+                    "textures-deferred={} "
+                    "title-texture-capture={}/{:.1f}ms",
+                    present.submitted_frame, interval_ms,
+                    double(now - long_frame_handoff_begin) * ms_per_tick,
+                    double(recorder_ticks) * ms_per_tick, recorder_frames, pipeline_creates,
+                    double(pipeline_wait_ticks) * ms_per_tick,
+                    double(pipeline_compile_ticks) * ms_per_tick, texture_allocations,
+                    double(texture_allocation_ticks) * ms_per_tick, textures_deferred,
+                    texture_captures,
+                    double(texture_capture_ticks) * ms_per_tick);
+                // Render-thread phases; "present" is the presenter's own work
+                // around the frame callback (image acquire and present).
+                const uint64_t rt_phase_ticks = rt_setup_ticks + rt_completion_ticks +
+                                                rt_texture_ticks + rt_record_ticks +
+                                                rt_finish_ticks;
+                const double rt_present_ms =
+                    recorder_ticks > rt_phase_ticks
+                        ? double(recorder_ticks - rt_phase_ticks) * ms_per_tick
+                        : 0.0;
+                std::string cpu_state = "n/a";
+#if defined(__ANDROID__)
+                // CPU speed now and its cap (cpu0 little, cpu4 big, cpu7 prime on
+                // MediaTek 4+3+1 / 4+4 layouts), and the core each thread last ran on.
+                cpu_state.clear();
+                for (int cpu : {0, 4, 7}) {
+                  char path[96];
+                  std::snprintf(path, sizeof(path),
+                                "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+                  const long long current = LongFrameReadNumber(path);
+                  std::snprintf(path, sizeof(path),
+                                "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", cpu);
+                  const long long cap = LongFrameReadNumber(path);
+                  cpu_state += fmt::format("{}cpu{}={}/{}MHz", cpu_state.empty() ? "" : " ", cpu,
+                                           current > 0 ? current / 1000 : -1,
+                                           cap > 0 ? cap / 1000 : -1);
+                }
+                cpu_state += fmt::format(" render-core={} title-core={}",
+                                         LongFrameLastCpu(render_tid), LongFrameLastCpu(title_tid));
+                const double title_cpu_report = title_cpu_ms;
+                const double render_cpu_report = render_cpu_ms;
+                const long major_report = major_faults;
+                const long minor_report = minor_faults;
+#else
+                const double title_cpu_report = -1.0;
+                const double render_cpu_report = -1.0;
+                const long major_report = -1;
+                const long minor_report = -1;
+#endif
+                REXLOG_WARN(
+                    "gta4-long-frame-detail: frame={} render: setup={:.1f} gpu-wait={:.1f} "
+                    "completion={:.1f} textures={:.1f} record={:.1f} finish={:.1f} "
+                    "present={:.1f} on-cpu={:.1f}ms | title: on-cpu={:.1f}ms queue-full={}/{:.1f}ms "
+                    "dxt-decoded={} convert={:.1f}ms (decode/astc/copy {:.1f}/{:.1f}/{:.1f}, "
+                    "small/mid/large {:.1f}/{:.1f}/{:.1f}) | worker: shaders={}/{:.1f}ms | "
+                    "io: {} reads {:.2f}MB {:.1f}ms slowest={:.1f}ms | faults: major={} minor={} | {}",
+                    present.submitted_frame, double(rt_setup_ticks) * ms_per_tick,
+                    double(rt_gpu_wait_ticks) * ms_per_tick,
+                    double(rt_completion_ticks) * ms_per_tick,
+                    double(rt_texture_ticks) * ms_per_tick, double(rt_record_ticks) * ms_per_tick,
+                    double(rt_finish_ticks) * ms_per_tick, rt_present_ms, render_cpu_report,
+                    title_cpu_report, title_queue_waits,
+                    double(title_queue_wait_ticks) * ms_per_tick, texture_captures_decoded,
+                    double(texture_convert_ticks) * ms_per_tick,
+                    double(convert_kind_ticks[0]) * ms_per_tick,
+                    double(convert_kind_ticks[1]) * ms_per_tick,
+                    double(convert_kind_ticks[2]) * ms_per_tick,
+                    double(convert_size_ticks[0]) * ms_per_tick,
+                    double(convert_size_ticks[1]) * ms_per_tick,
+                    double(convert_size_ticks[2]) * ms_per_tick, shader_registrations,
+                    double(shader_registration_ticks) * ms_per_tick, io_reads,
+                    double(io_bytes) / 1048576.0, double(io_service_ns) / 1e6,
+                    double(io_slowest_ns) / 1e6, major_report, minor_report, cpu_state);
+              }
+            }
+            last_present_tick = now;
+            // Texture formats captured (about every 30 s at 30 FPS): how much of
+            // the streamed texture data is DXT1 / DXT3 / DXT5, and in what form
+            // it is stored on this GPU (dxt1=astc means ASTC 4x4).
+            static uint32_t format_report_presents = 0;
+            if (++format_report_presents >= 900) {
+              format_report_presents = 0;
+              uint64_t counts[4], bytes[4];
+              for (size_t i = 0; i < 4; ++i) {
+                counts[i] = g_texture_format_stats.count[i].exchange(0, std::memory_order_relaxed);
+                bytes[i] = g_texture_format_stats.bytes[i].exchange(0, std::memory_order_relaxed);
+              }
+              if (counts[0] + counts[1] + counts[2] + counts[3]) {
+                REXLOG_WARN(
+                    "gta4-texture-formats: dxt1={}/{:.1f}MB dxt3={}/{:.1f}MB dxt5={}/{:.1f}MB "
+                    "other={}/{:.1f}MB (texture images created / GPU MB, last ~30 s) "
+                    "dxt1-storage={}",
+                    counts[0], double(bytes[0]) / 1048576.0, counts[1],
+                    double(bytes[1]) / 1048576.0, counts[2], double(bytes[2]) / 1048576.0,
+                    counts[3], double(bytes[3]) / 1048576.0,
+                    g_transcode_dxt1_to_astc.load(std::memory_order_relaxed) ? "astc"
+                    : g_decode_dxt1_to_a1r5g5b5.load(std::memory_order_relaxed)
+                        ? "a1r5g5b5"
+                    : g_decode_dxt_textures.load(std::memory_order_relaxed) ? "rgba8"
+                                                                             : "bc1");
+              }
+            }
+          }
           MarkFrameTimeline(present.submitted_frame, kTimelineWorkerHandoff);
           SwapAssemblyFrame();
           recording_release_effects_.swap(assembly_release_effects_);
@@ -7141,7 +7743,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
               }
               __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
                                   "skips/frame: invisible-draws=%.1f repeated-clears=%.1f "
-                                  "water-reflection=%.2f water-culled=%.1f shadow-culled=%.1f "
+                                  "water-reflection=%.2f water-culled=%.1f shadow-culled=%.1f shadow-skipped=%.1f "
                                   "lazy-resolves=%.1f "
                                   "kept-state=%.1f "
                                   "resolve-swaps=%.1f/%.1f present-from-surface=%.2f "
@@ -7152,6 +7754,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                                   g_water_reflections_skipped.exchange(0) / 120.0,
                                   g_water_reflection_draws_culled.exchange(0) / 120.0,
                                   g_shadow_draws_culled.exchange(0) / 120.0,
+                                  g_shadow_commands_skipped.exchange(0) / 120.0,
 
                                   g_lazy_resolves_skipped.exchange(0) / 120.0,
                                   g_draw_state_kept.exchange(0) / 120.0,
@@ -7936,6 +8539,54 @@ bool Gta4NativeGraphicsSystem::ApplyShaderConstantDelta(NativeCommand& command, 
     }
   }
 
+  // gta4_disable_color_filter / gta4_disable_bloom: for the final composite
+  // draw only, replace the grade constants with neutral values in the worker's
+  // constant state, before this draw takes its constant snapshot, so every
+  // upload path sees them. Kept fields (bloom threshold, adaptation) come from
+  // the state as the game set it. Unused registers for any other shader.
+  if (command.type == CommandType::kDrawPrimitive ||
+      command.type == CommandType::kDrawPrimitiveUp ||
+      command.type == CommandType::kDrawIndexedPrimitive) {
+    const NativeShader* grade_pixel = pipeline_state_.pixel_shader_resource;
+    const uint32_t grade_register = grade_pixel ? PostFxGradeBaseRegister(grade_pixel->hash) : 0;
+    const bool no_color_filter = grade_register && REXCVAR_GET(gta4_disable_color_filter);
+    const bool no_bloom = grade_register && REXCVAR_GET(gta4_disable_bloom);
+    if ((no_color_filter || no_bloom) &&
+        (grade_register + 4) * 16 <= state.pixel_constants.byte_size()) {
+      // Guest-endian (big-endian) float4 x4: ToneMapParams, deSatContrastGamma,
+      // ColorCorrect, ColorShift.
+      ConstantPayloadDelta grade;
+      grade.ranges.push_back({grade_register * 16, 0, 64});
+      grade.payload.assign(state.pixel_constants.canonical().begin() + grade_register * 16,
+                           state.pixel_constants.canonical().begin() + grade_register * 16 + 64);
+      const auto set = [&grade](uint32_t vector, uint32_t component, float value) {
+        const uint32_t word = __builtin_bswap32(std::bit_cast<uint32_t>(value));
+        std::memcpy(grade.payload.data() + vector * 16 + component * 4, &word, sizeof(word));
+      };
+      if (no_bloom) set(0, 2, 0.0f);  // ToneMapParams.z: bloom strength
+      if (no_color_filter) {
+        // out = lerp(ColorShift.rgb * w * lum, saturated, saturate(w * lum))
+        //       * 2 * ColorCorrect.rgb * lum^(contrast - 1)
+        set(1, 0, 1.0f);  // saturation x1
+        set(1, 2, 1.0f);  // contrast exponent: lum^0
+        set(2, 0, 0.5f);  // colour correction x(2 * 0.5)
+        set(2, 1, 0.5f);
+        set(2, 2, 0.5f);
+        set(3, 0, 0.0f);  // no dark-area tint ...
+        set(3, 1, 0.0f);
+        set(3, 2, 0.0f);
+        set(3, 3, 10000.0f);  // ... and the full colour from luminance 1e-4 up
+      }
+      const ConstantApplyResult grade_result = state.pixel_constants.Apply(grade, content_hash, consume);
+      if (!grade_result) {
+        return false;
+      }
+      if (grade_result.changed) {
+        pixel_result.changed = true;
+      }
+    }
+  }
+
   command.dirty_components &= ~kConstantComponents;
   if (vertex_result.changed) {
     command.dirty_components |= DirtyStateComponentBit(DirtyStateComponent::kVertexConstants);
@@ -8393,6 +9044,16 @@ VkFormat Gta4NativeGraphicsSystem::GetDefaultVertexFormat(NativeVertexNumericTyp
 }
 
 void Gta4NativeGraphicsSystem::RegisterShader(const RegisterShaderCommand& command) {
+  const bool long_frame_timing = g_long_frame_timing.load(std::memory_order_relaxed);
+  const uint64_t long_frame_begin =
+      long_frame_timing ? rex::chrono::Clock::QueryHostTickCount() : 0;
+  const auto long_frame_record = MakeScopeExit([long_frame_timing, long_frame_begin] {
+    if (long_frame_timing) {
+      g_long_frame.shader_registration_ticks.fetch_add(
+          rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
+    }
+    g_long_frame.shader_registrations.fetch_add(1, std::memory_order_relaxed);
+  });
   static_assert(uint32_t(ShaderStage::kPixel) == kShaderOverrideStagePixel);
   static_assert(uint32_t(ShaderStage::kVertex) == kShaderOverrideStageVertex);
 
@@ -16557,6 +17218,23 @@ void Gta4NativeGraphicsSystem::CheckTextureDetileValidations(VkBuffer reused_buf
     const size_t size = std::min(reference.size(), it->texture->converted_payload_size);
     const bool equal = !std::memcmp(reference.data(), it->mapping, size);
     const uint64_t count = ++checked;
+    // GPU block conversion self-check: which kind this texture used.
+    const uint32_t job_flags =
+        it->texture->detile_jobs.empty() ? 0u : it->texture->detile_jobs.front().flags;
+    const int kind = (job_flags & (1u << 13)) ? 0 : ((job_flags >> 14) & 3u) ? 1 : -1;
+    static constexpr const char* kKindNames[2] = {"DXT1->ASTC", "DXT3/DXT5 decode"};
+    if (kind >= 0) {
+      if (!equal) {
+        if (!g_gpu_conversion_failed[kind].exchange(true)) {
+          REXLOG_WARN("gta4-native-detile: GPU {} self-check FAILED; converting on the CPU for "
+                      "the rest of this session",
+                      kKindNames[kind]);
+        }
+      } else if (g_gpu_conversion_checks_passed[kind].fetch_add(1) + 1 == kGpuConversionChecks) {
+        REXLOG_WARN("gta4-native-detile: GPU {} self-check passed ({} textures)", kKindNames[kind],
+                    kGpuConversionChecks);
+      }
+    }
     if (!equal) {
       const uint64_t bad = ++mismatched;
       size_t first = 0;
@@ -17586,6 +18264,7 @@ VkPipeline Gta4NativeGraphicsSystem::PublishNativePipeline(
                               memory::LifecycleReason::kCacheMiss, NativePipelineKeyHash{}(key), 0,
                               0, sizeof(NativePipeline), sizeof(NativePipeline), 0,
                               diagnostic_submitted_frame_);
+  g_long_frame.pipeline_creates.fetch_add(1, std::memory_order_relaxed);
   if (IsNativeGpuProfileFrameActive()) {
     AddNativeGpuProfileCounter(performance::Counter::kPipelineCreates);
   } else {
@@ -17598,6 +18277,8 @@ VkPipeline Gta4NativeGraphicsSystem::PublishNativePipeline(
 
 void Gta4NativeGraphicsSystem::RecordNativePipelineTiming(uint64_t compile_ticks,
                                                           uint64_t wait_ticks) {
+  g_long_frame.pipeline_compile_ticks.fetch_add(compile_ticks, std::memory_order_relaxed);
+  g_long_frame.pipeline_wait_ticks.fetch_add(wait_ticks, std::memory_order_relaxed);
   if (IsNativeGpuProfileFrameActive()) {
     auto& builder = native_gpu_profile_state_.frames[active_frame_slot_].sample_builder;
     builder.AddCpuRange(performance::CpuRange::kPipelineCompileJobs, compile_ticks);
@@ -18333,7 +19014,8 @@ void Gta4NativeGraphicsSystem::DestroyNativeTextureImage(NativeTextureImage& ima
   const auto& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
   if (image_allocation_pool_enabled_ && image.memory_accounted && image.allocation_pool_compatible &&
-      image.resource.image && image.resource.memory && image.source &&
+      image.resource.image && (image.resource.memory || image.resource.vma_allocation) &&
+      image.source &&
       CanDiscardNativeTextureImageContents(image.source->gpu_produced, !image.source->payload.empty()) &&
       texture_allocation_pool_.CanRetain(image.allocation_size, image.last_used_submission,
                                          completed_command_buffer_submission_)) {
@@ -18380,8 +19062,21 @@ void Gta4NativeGraphicsSystem::DestroyNativeTextureImage(NativeTextureImage& ima
     TraceTvImageLifecycle("image-destroy", image, "vkDestroyImage");
     TraceNativeFlightMutation("destroy", NativeFlightResourceKind::kTextureImage,
                               NativeVulkanHandleIdentity(image.resource.image));
-    profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return dfn.vkDestroyImage(device, image.resource.image, nullptr); });
+    if (image.resource.vma_allocation) {
+      // Destroys the image and returns its range to the shared block.
+      profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] {
+        return vmaDestroyImage(texture_vma_allocator_, image.resource.image,
+                               image.resource.vma_allocation);
+      });
+      image.resource.vma_allocation = nullptr;
+    } else {
+      profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return dfn.vkDestroyImage(device, image.resource.image, nullptr); });
+    }
     image.resource.image = VK_NULL_HANDLE;
+  }
+  if (image.resource.vma_allocation) {
+    vmaFreeMemory(texture_vma_allocator_, image.resource.vma_allocation);
+    image.resource.vma_allocation = nullptr;
   }
   if (image.resource.memory) {
     profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return dfn.vkFreeMemory(device, image.resource.memory, nullptr); });
@@ -18433,7 +19128,8 @@ bool Gta4NativeGraphicsSystem::ReleaseRetiredTextureImages(bool drain_all) {
       // bounded at its producer; explicit guest releases must keep up with all
       // superseded generations or the supposedly retired queue grows forever.
       DestroyNativeTextureImage(*image);
-      if (image->resource.image || image->resource.memory || image->resource.view ||
+      if (image->resource.image || image->resource.memory || image->resource.vma_allocation ||
+          image->resource.view ||
           image->packed_stencil_view || !image->mip_views.empty()) {
         REXLOG_ERROR("gta4-native-memory: retirement still owns Vulkan objects; retaining it");
         return false;
@@ -18458,6 +19154,13 @@ void Gta4NativeGraphicsSystem::TrimTextureAllocationPool(bool all) {
         for (auto view : allocation.mip_views) destroy_view(view);
         destroy_view(allocation.packed_stencil_view);
         destroy_view(allocation.resource.view);
+        if (allocation.resource.vma_allocation) {
+          profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] {
+            return vmaDestroyImage(texture_vma_allocator_, allocation.resource.image,
+                                   allocation.resource.vma_allocation);
+          });
+          return;
+        }
         profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return device->functions().vkDestroyImage(device->device(),allocation.resource.image,nullptr); });
         profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return device->functions().vkFreeMemory(device->device(),allocation.resource.memory,nullptr); });
       });
@@ -18466,6 +19169,28 @@ void Gta4NativeGraphicsSystem::TrimTextureAllocationPool(bool all) {
 bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInfo& image_info,
                                                           NativeTextureImage& image) {
   const profile::CpuScope profile_scope(profile::CpuOp::kTextureAllocate);
+  const bool long_frame_timing = g_long_frame_timing.load(std::memory_order_relaxed);
+  const uint64_t long_frame_begin =
+      long_frame_timing ? rex::chrono::Clock::QueryHostTickCount() : 0;
+  const auto long_frame_record = MakeScopeExit([long_frame_timing, long_frame_begin, &image] {
+    if (long_frame_timing) {
+      g_long_frame.texture_allocation_ticks.fetch_add(
+          rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
+    }
+    g_long_frame.texture_allocations.fetch_add(1, std::memory_order_relaxed);
+    // Texture-format report: one entry per texture image actually created
+    // (or recycled) for guest data, with the GPU memory it occupies.
+    if (image.resource.image && image.source && !image.source->gpu_produced) {
+      const xenos::TextureFormat base = GetBaseFormat(image.source->info.format);
+      const size_t family = base == xenos::TextureFormat::k_DXT1     ? 0
+                            : base == xenos::TextureFormat::k_DXT2_3 ? 1
+                            : base == xenos::TextureFormat::k_DXT4_5 ? 2
+                                                                     : 3;
+      g_texture_format_stats.count[family].fetch_add(1, std::memory_order_relaxed);
+      g_texture_format_stats.bytes[family].fetch_add(image.allocation_size,
+                                                     std::memory_order_relaxed);
+    }
+  });
 
   auto* vulkan_provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
   const ui::vulkan::VulkanDevice* vulkan_device =
@@ -18473,11 +19198,23 @@ bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInf
   if (!vulkan_device) {
     return false;
   }
+  if (!texture_vma_allocator_ && !texture_vma_allocator_failed_) {
+    // Not externally synchronized: the reclaimer below frees sub-allocated
+    // images on its own thread while this worker allocates.
+    texture_vma_allocator_ = ui::vulkan::CreateVmaAllocator(vulkan_device, false);
+    if (!texture_vma_allocator_) {
+      texture_vma_allocator_failed_ = true;
+      REXLOG_WARN("gta4-native-texture-vma: allocator unavailable; using one allocation per texture");
+    }
+  }
   if (!texture_reclaimer_) {
     // Only detached, GPU-complete handles reach this worker. It is joined
     // before any device teardown, and its retained bytes remain budgeted.
+    // The allocator outlives the reclaimer: both are torn down in
+    // DestroyNativeRendererObjects, the reclaimer first.
     texture_reclaimer_ = std::make_unique<NativeResourceReclaimer<ReusableNativeImage>>(
-        67108864, 256, [vulkan_device](ReusableNativeImage& allocation) {
+        67108864, 256, [vulkan_device, vma_allocator = texture_vma_allocator_](
+                           ReusableNativeImage& allocation) {
           const auto destroy = [&] {
             const auto& functions = vulkan_device->functions();
             const VkDevice device = vulkan_device->device();
@@ -18486,6 +19223,11 @@ bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInf
             if (allocation.packed_stencil_view)
               functions.vkDestroyImageView(device, allocation.packed_stencil_view, nullptr);
             if (allocation.resource.view) functions.vkDestroyImageView(device, allocation.resource.view, nullptr);
+            if (allocation.resource.vma_allocation) {
+              vmaDestroyImage(vma_allocator, allocation.resource.image,
+                              allocation.resource.vma_allocation);
+              return;
+            }
             if (allocation.resource.image) functions.vkDestroyImage(device, allocation.resource.image, nullptr);
             if (allocation.resource.memory) functions.vkFreeMemory(device, allocation.resource.memory, nullptr);
           };
@@ -18498,9 +19240,49 @@ bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInf
   }
   // Unsupported tuples cannot recover by evicting textures or waiting for GPU
   // work. Keep capability rejection outside the memory-pressure retry loop.
-  if (!ui::vulkan::util::IsImageCreateInfoSupported(vulkan_device, image_info)) {
-    return false;
+  // Same checks as ui::vulkan::util::IsImageCreateInfoSupported, but the
+  // driver query is cached per {format, type, tiling, usage, flags}: streaming
+  // creates hundreds of images per area and the answer never changes.
+  {
+    if (image_info.pNext) {
+      return false;
+    }
+    const std::array<uint32_t, 5> format_key = {uint32_t(image_info.format),
+                                                uint32_t(image_info.imageType),
+                                                uint32_t(image_info.tiling), image_info.usage,
+                                                image_info.flags};
+    auto format_it = texture_image_format_cache_.find(format_key);
+    if (format_it == texture_image_format_cache_.end()) {
+      VkImageFormatProperties queried{};
+      std::optional<VkImageFormatProperties> entry;
+      if (vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceImageFormatProperties(
+              vulkan_device->physical_device(), image_info.format, image_info.imageType,
+              image_info.tiling, image_info.usage, image_info.flags, &queried) == VK_SUCCESS) {
+        entry = queried;
+      }
+      format_it = texture_image_format_cache_.emplace(format_key, entry).first;
+    }
+    if (!format_it->second) {
+      return false;
+    }
+    const VkImageFormatProperties& limits = *format_it->second;
+    if (!image_info.extent.width || !image_info.extent.height || !image_info.extent.depth ||
+        image_info.extent.width > limits.maxExtent.width ||
+        image_info.extent.height > limits.maxExtent.height ||
+        image_info.extent.depth > limits.maxExtent.depth || !image_info.mipLevels ||
+        image_info.mipLevels > limits.maxMipLevels || !image_info.arrayLayers ||
+        image_info.arrayLayers > limits.maxArrayLayers ||
+        (limits.sampleCounts & image_info.samples) == 0) {
+      return false;
+    }
   }
+  if (!texture_memory_properties_) {
+    VkPhysicalDeviceMemoryProperties queried{};
+    vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceMemoryProperties(
+        vulkan_device->physical_device(), &queried);
+    texture_memory_properties_ = queried;
+  }
+  const VkPhysicalDeviceMemoryProperties& memory_properties = *texture_memory_properties_;
   if (next_native_image_lifetime_ == std::numeric_limits<uint64_t>::max()) {
     return false;
   }
@@ -18522,14 +19304,60 @@ bool Gta4NativeGraphicsSystem::AllocateNativeTextureImage(const VkImageCreateInf
     ++texture_allocation_reuses_;
     return true;
   }
+  // Streamed, CPU-uploaded color textures: carve the image out of a shared
+  // block. A dedicated vkAllocateMemory per texture costs ~0.4 ms on Mali
+  // (kernel call plus page clearing) and runs on the recording thread, so new
+  // textures caused frame hitches. Resolve targets, reflections, depth and
+  // packed-depth aliases keep dedicated memory: aliasing checks compare
+  // resource.memory between images, and those images are long-lived anyway.
+  // On failure this falls through to the dedicated path and its eviction retry.
+  const bool suballocate = texture_vma_allocator_ &&
+                           REXCVAR_GET(gta4_native_texture_suballocation) &&
+                           image.allocation_pool_compatible && image.source &&
+                           !image.source->gpu_produced && !image.source->packed_depth_source &&
+                           !image.is_reflection && image.aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+  if (suballocate) {
+    VmaAllocationCreateInfo allocation_info{};
+    allocation_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    VmaAllocationInfo allocation_result{};
+    VkImage vma_image = VK_NULL_HANDLE;
+    VmaAllocation vma_allocation = nullptr;
+    if (vmaCreateImage(texture_vma_allocator_, &image_info, &allocation_info, &vma_image,
+                       &vma_allocation, &allocation_result) == VK_SUCCESS) {
+      image.resource.image = vma_image;
+      image.resource.memory = VK_NULL_HANDLE;
+      image.resource.vma_allocation = vma_allocation;
+      image.memory_type = allocation_result.memoryType;
+      image.allocation_size = allocation_result.size;
+      image.memory_heap = image.memory_type < memory_properties.memoryTypeCount
+                              ? memory_properties.memoryTypes[image.memory_type].heapIndex
+                              : UINT32_MAX;
+      // Blocks close to allocations means VMA fell back to dedicated memory
+      // (driver prefers it), so the change would not help on this device.
+      if ((++texture_vma_allocation_count_ % 512) == 1) {
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
+        vmaGetHeapBudgets(texture_vma_allocator_, budgets);
+        uint64_t blocks = 0, allocations = 0, block_bytes = 0, allocation_bytes = 0;
+        for (uint32_t heap = 0; heap < memory_properties.memoryHeapCount; ++heap) {
+          blocks += budgets[heap].statistics.blockCount;
+          allocations += budgets[heap].statistics.allocationCount;
+          block_bytes += budgets[heap].statistics.blockBytes;
+          allocation_bytes += budgets[heap].statistics.allocationBytes;
+        }
+        REXLOG_INFO(
+            "gta4-native-texture-vma: created={} live-allocations={} blocks={} "
+            "block-mb={:.1f} used-mb={:.1f}",
+            texture_vma_allocation_count_, allocations, blocks, double(block_bytes) / 1048576.0,
+            double(allocation_bytes) / 1048576.0);
+      }
+      return true;
+    }
+  }
   for (uint32_t attempt = 0;; ++attempt) {
     if (ui::vulkan::util::CreateDedicatedAllocationImage(
             vulkan_device, image_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal,
             image.resource.image, image.resource.memory, &image.memory_type,
             &image.allocation_size)) {
-      VkPhysicalDeviceMemoryProperties memory_properties{};
-      vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceMemoryProperties(
-          vulkan_device->physical_device(), &memory_properties);
       image.memory_heap = image.memory_type < memory_properties.memoryTypeCount
                               ? memory_properties.memoryTypes[image.memory_type].heapIndex
                               : UINT32_MAX;
@@ -18601,6 +19429,7 @@ Gta4NativeGraphicsSystem::NativeTextureImage* Gta4NativeGraphicsSystem::GetOrCre
     }
     return nullptr;
   };
+  last_texture_deferred_ = false;
   if (!texture) {
     return nullptr;
   }
@@ -18629,6 +19458,30 @@ Gta4NativeGraphicsSystem::NativeTextureImage* Gta4NativeGraphicsSystem::GetOrCre
     return existing->second.get();
   }
   protected_texture_generations_.insert(texture->generation);
+  // Creation budget for new streamed (guest snapshot) textures. Render
+  // targets, resolves, packed depth and font atlases are never deferred.
+  const uint32_t create_budget_ms = REXCVAR_GET(gta4_native_texture_create_budget_ms);
+  const bool budgeted = create_budget_ms && !texture->gpu_produced &&
+                        !texture->packed_depth_source && !texture->vector_font_replacement &&
+                        texture->origin == NativeTextureOrigin::kGuestSnapshot;
+  uint64_t create_begin = 0;
+  if (budgeted) {
+    if (texture_create_budget_frame_ != active_texture_frame_) {
+      texture_create_budget_frame_ = active_texture_frame_;
+      texture_create_spent_ticks_ = 0;
+    }
+    const uint64_t budget_ticks =
+        uint64_t(create_budget_ms) * rex::chrono::Clock::QueryHostTickFrequency() / 1000;
+    if (texture_create_spent_ticks_ >= budget_ticks) {
+      last_texture_deferred_ = true;
+      g_long_frame.textures_deferred.fetch_add(1, std::memory_order_relaxed);
+      return nullptr;
+    }
+    create_begin = rex::chrono::Clock::QueryHostTickCount();
+  }
+  const auto charge_budget = MakeScopeExit([this, budgeted, create_begin] {
+    if (budgeted) texture_create_spent_ticks_ += rex::chrono::Clock::QueryHostTickCount() - create_begin;
+  });
   VkFormat format = ConvertTextureFormat(texture->info.format);
   // Set when the GPU cannot sample this BC format (Mali): the payload is
   // decoded to RGBA8 on the CPU before upload instead.
@@ -19889,6 +20742,10 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       const bool required = (command.used_texture_mask & stage_bit) != 0;
       NativeTextureImage* image = required
           ? prepared_image(command.textures[stage]) : nullptr;
+      // Deferred by the creation budget: the draw waits for a later frame
+      // (skipped like a failed binding, but expected, so not logged).
+      const bool image_deferred =
+          required && command.textures[stage] && !image && last_texture_deferred_;
       if (image && command.temporal_scene_binding && command.temporal_scene_stage == stage)
         image = command.temporal_scene_binding;
       if (image == command.temporal_scene_binding && image) {
@@ -20173,7 +21030,7 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       }
       if (NativeBindingFailed(realization)) {
         command.failed_texture_mask |= stage_bit;
-        REXLOG_ERROR(
+        if (!image_deferred) REXLOG_ERROR(
             "gta4-native-cause: point=required-binding-failed frame={} cmd={} stage={} "
             "status={} handle={:08X} generation={} requested-mask={:08X} "
             "image-mask={:08X} sampler-mask={:08X}",
@@ -31395,7 +32252,9 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   // The shadow pass is about half of the draws at the bridge; on skipped
   // frames its draws, clears and resolves are dropped like a reflection's.
   const uint32_t shadow_interval = diagnostic_frame ? 1u : REXCVAR_GET(gta4_native_shadow_interval);
-  const bool skip_shadows = shadow_interval > 1 && submitted_frame % shadow_interval != 0;
+  // Every Nth frame is done at capture (SkipShadowCapture): the skipped
+  // frames' shadow commands never reach this queue.
+  const bool skip_shadows = false;
   const bool shadows_off = shadow_interval == 0;
   // The pass tag (kRetailWarpShadow) reaches the renderer only while the
   // profiler is on. Outside it the shadow pass is recognized by its target:
@@ -37296,6 +38155,18 @@ bool Gta4NativeGraphicsSystem::PublishFrame(
     const PresentCommand& present,
     const std::shared_ptr<const NativeTextureResource>& present_source,
     const std::shared_ptr<const EnvironmentalDataV2>& environmental_data) {
+  const uint64_t long_frame_begin = rex::chrono::Clock::QueryHostTickCount();
+  const auto long_frame_record = MakeScopeExit([long_frame_begin] {
+    g_long_frame.recorder_ticks.fetch_add(
+        rex::chrono::Clock::QueryHostTickCount() - long_frame_begin, std::memory_order_relaxed);
+    g_long_frame.recorder_frames.fetch_add(1, std::memory_order_relaxed);
+  });
+#if defined(__ANDROID__)
+  {
+    static thread_local const int32_t long_frame_tid = int32_t(gettid());
+    g_long_frame.render_tid.store(long_frame_tid, std::memory_order_relaxed);
+  }
+#endif
   native_flight_enabled_.store(gpu_flight::IsEnabled(), std::memory_order_relaxed);
   const bool detail_requested = CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeProfiler) &&
       !native_gpu_profile_state_.capture_complete && !native_gpu_profile_state_.export_started &&
@@ -37544,6 +38415,16 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
             CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeProfiler);
         profile::CpuPhaseScope detail_callback_phase(profile::CpuPhase::kSetup);
         const profile::CpuScope detail_callback_scope(profile::CpuOp::kCallback);
+        // Long-frame report: each mark adds the time since the previous mark
+        // to one phase; whatever follows the last mark counts as "finish".
+        uint64_t long_frame_phase_tick = rex::chrono::Clock::QueryHostTickCount();
+        const auto long_frame_phase = [&long_frame_phase_tick](std::atomic<uint64_t>& phase) {
+          const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+          phase.fetch_add(now - long_frame_phase_tick, std::memory_order_relaxed);
+          long_frame_phase_tick = now;
+        };
+        const auto long_frame_phase_finish =
+            MakeScopeExit([&long_frame_phase] { long_frame_phase(g_long_frame.rt_finish_ticks); });
         const uint64_t native_profile_callback_begin =
             native_profiler_enabled ? rex::chrono::Clock::QueryHostTickCount() : 0;
         uint64_t native_profile_wait_ticks = 0;
@@ -37597,6 +38478,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
           return false;
         }
         detail_callback_phase.Set(profile::CpuPhase::kCompletion);
+        long_frame_phase(g_long_frame.rt_setup_ticks);
         const uint64_t native_profile_wait_begin =
             native_profiler_enabled ? rex::chrono::Clock::QueryHostTickCount() : 0;
         uint64_t native_profile_completion_processing_ticks = 0;
@@ -37643,6 +38525,9 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         }
         frame_context_tokens_[active_frame_slot_] = *frame_token;
         frame_context_serials_[active_frame_slot_] = 0;
+        long_frame_phase(g_long_frame.rt_completion_ticks);
+        g_long_frame.rt_gpu_wait_ticks.fetch_add(native_profile_wait_ticks,
+                                                 std::memory_order_relaxed);
         detail_callback_phase.Set(profile::CpuPhase::kHousekeeping);
         const uint64_t native_profile_housekeeping_begin =
             native_profiler_enabled ? rex::chrono::Clock::QueryHostTickCount() : 0;
@@ -37827,6 +38712,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         temporal_presenter_acquired_ = false;
 
         detail_callback_phase.Set(profile::CpuPhase::kTextures);
+        long_frame_phase(g_long_frame.rt_setup_ticks);
         const uint64_t native_profile_texture_begin =
             native_profile_frame_started ? rex::chrono::Clock::QueryHostTickCount() : 0;
         SwitchNativeGpuProfileRange(command_buffer_, performance::GpuRange::kTexturePreparation);
@@ -37892,6 +38778,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         bool presenter_transfer_written = false;
         bool presenter_written = false;
         detail_callback_phase.Set(profile::CpuPhase::kRecording);
+        long_frame_phase(g_long_frame.rt_texture_ticks);
         const uint64_t native_profile_record_begin =
             native_profile_frame_started ? rex::chrono::Clock::QueryHostTickCount() : 0;
         SwitchNativeGpuProfileRange(command_buffer_, performance::GpuRange::kUnattributed);
@@ -37931,6 +38818,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         }
 
         detail_callback_phase.Set(profile::CpuPhase::kFinalize);
+        long_frame_phase(g_long_frame.rt_record_ticks);
         const uint64_t native_profile_finalize_begin =
             native_profile_frame_started ? rex::chrono::Clock::QueryHostTickCount() : 0;
         SwitchNativeGpuProfileRange(command_buffer_, performance::GpuRange::kFrameRelease);
@@ -38233,7 +39121,15 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         return presenter_written;
       },
       ui::GuestOutputProvenance{
-          .frame_rate_limit = rex::cvar::Query<uint32_t>("gta4_frame_limit"),
+          .frame_rate_limit = [this] {
+            // GTA IV's loading-screen-active byte (gta4_transition_hooks.cpp).
+            constexpr uint32_t kLoadingActiveGlobal = 0x831D5335;
+            if (REXCVAR_GET(gta4_unlock_loading_fps) && memory_) {
+              const auto* loading = memory_->TranslateVirtual<const uint8_t*>(kLoadingActiveGlobal);
+              if (loading && *loading) return 0u;
+            }
+            return rex::cvar::Query<uint32_t>("gta4_frame_limit");
+          }(),
           .producer_backpressure = present.device != 0,
           .tv_session_id = present.diagnostic_tv_session_id,
           .title_present_id = present.diagnostic_present_id,
@@ -38512,6 +39408,13 @@ void Gta4NativeGraphicsSystem::DestroyNativeRendererObjects() {
   native_descriptor_capacity_ = 0;
   native_sampler_descriptor_capacity_ = 0;
   null_images_initialized_ = false;
+  // Last: the reclaimer is joined and the allocation pool trimmed above, and
+  // every live and retired texture image has been destroyed.
+  if (texture_vma_allocator_) {
+    vmaDestroyAllocator(texture_vma_allocator_);
+    texture_vma_allocator_ = nullptr;
+  }
+  texture_vma_allocator_failed_ = false;
   FinalizeNativeMemoryProfile(diagnostic_submitted_frame_);
 }
 

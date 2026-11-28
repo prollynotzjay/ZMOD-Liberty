@@ -24,8 +24,20 @@
 #include <rex/logging.h>
 #include <rex/perf/counter.h>
 #include <SDL3/SDL.h>
+#if defined(__ANDROID__)
+#include <pthread.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
+REXCVAR_DEFINE_UINT32(audio_android_device_frames, 2048, "Audio",
+                      "Android (normal latency mode): frames per SDL/AAudio buffer. SDL keeps "
+                      "three of them between its audio thread and the AAudio callback; its "
+                      "default of 960 (20 ms, 60 ms total) underran about 7% of the time on a "
+                      "Dimensity 8300. 0 = SDL default")
+    .range(0, 8192)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(audio_low_latency, false, "Audio",
                     "Android: open AAudio in low-latency (MMAP) mode. Its buffer is a couple of "
                     "2 ms bursts, so any scheduling hiccup becomes a gap; the normal mode buffers "
@@ -70,6 +82,15 @@ bool SDLAudioDriver::Initialize() {
   // Set audio category for proper OS audio handling
   SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
   SDL_SetHint(SDL_HINT_ANDROID_LOW_LATENCY_AUDIO, REXCVAR_GET(audio_low_latency) ? "1" : "0");
+#if defined(__ANDROID__)
+  // SDL's AAudio backend hands data from its audio thread to the AAudio callback
+  // through three buffers of this size; with the 20 ms default a short stall of
+  // either thread empties them and the output underruns (crackle).
+  if (!REXCVAR_GET(audio_low_latency) && REXCVAR_GET(audio_android_device_frames)) {
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES,
+                std::to_string(REXCVAR_GET(audio_android_device_frames)).c_str());
+  }
+#endif
 
   // Set app name for audio device identification
   SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "rexglue");
@@ -272,6 +293,20 @@ void SDLAudioDriver::Shutdown() {
 void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
                                  [[maybe_unused]] int total_amount) {
   SCOPE_profile_cpu_f("apu");
+#if defined(__ANDROID__)
+  // This runs on SDL's audio device thread, which feeds the AAudio callback.
+  // Give it a recognizable name (the CPU boost session in
+  // android_performance_hint.cpp looks for "SDLAudioPump") and the same
+  // audio priority as the guest Audio Worker, once per thread.
+  static thread_local bool audio_thread_configured = false;
+  if (!audio_thread_configured) {
+    audio_thread_configured = true;
+    pthread_setname_np(pthread_self(), "SDLAudioPump");
+    const int priority_result = setpriority(PRIO_PROCESS, gettid(), -16);
+    REXAPU_INFO("SDL audio thread tid={} renamed SDLAudioPump, priority -16 result={}",
+                int(gettid()), priority_result);
+  }
+#endif
   if (!userdata || !stream) {
     REXAPU_ERROR("SDLAudioDriver::SDLCallback called with nullptr.");
     return;

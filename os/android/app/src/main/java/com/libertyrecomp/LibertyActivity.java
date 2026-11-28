@@ -72,6 +72,7 @@ public class LibertyActivity extends SDLActivity {
     static final String EXTRA_DEBUG_LOG = "debug_log";
     /** Launcher "Performance test settings": no sun shadow map. */
     static final String EXTRA_SHADOWS_OFF = "perf_shadows_off";
+    static final String EXTRA_SHADOW_INTERVAL = "perf_shadow_interval";
     /** Launcher "Performance test settings": fixed 0.5 draw distance. */
     static final String EXTRA_HALF_DRAW_DISTANCE = "perf_half_draw_distance";
     /** Launcher "Performance test settings": GPU held at its highest clock. */
@@ -231,7 +232,10 @@ public class LibertyActivity extends SDLActivity {
         arguments.removeIf(a -> a.startsWith("--gta4_native_shadow_interval")
                 || a.startsWith("--gta4_native_water_reflection_interval")
                 || a.startsWith("--gta4_native_environment_reflection_interval"));
-        arguments.add("--gta4_native_shadow_interval=" + (shadowsOff ? 0 : 1));
+        // 1 every frame, 2-3 every Nth frame, 0 off.
+        int shadowInterval = shadowsOff ? 0
+                : Math.max(0, Math.min(intent.getIntExtra(EXTRA_SHADOW_INTERVAL, 1), 3));
+        arguments.add("--gta4_native_shadow_interval=" + shadowInterval);
         arguments.removeIf(a -> a.startsWith("--android_gpu_turbo"));
         arguments.add("--android_gpu_turbo=" + intent.getBooleanExtra(EXTRA_GPU_TURBO, false));
         // Only adds: safe mode can also come from args.txt (scripts/regress.sh --safe).
@@ -316,10 +320,56 @@ public class LibertyActivity extends SDLActivity {
         // and the whole process log is recorded into files/debug_logs/.
         applyPerformanceTestArguments(arguments);
         mDebugLog = getIntent() != null && getIntent().getBooleanExtra(EXTRA_DEBUG_LOG, false);
+        // Several --diagnostics_categories lines (args.txt, overlay) are merged
+        // into one: the runtime keeps only the last and would silently drop the
+        // others (e.g. "presenter" lost to a later "native-profiler" line).
+        java.util.LinkedHashSet<String> categories = new java.util.LinkedHashSet<>();
+        for (String argument : arguments) {
+            for (String prefix : new String[] {"--diagnostics_categories=",
+                                               "--diagnostics-categories="}) {
+                if (argument.startsWith(prefix)) {
+                    for (String category : argument.substring(prefix.length()).split(",")) {
+                        if (!category.trim().isEmpty()) {
+                            categories.add(category.trim().toLowerCase(java.util.Locale.ROOT));
+                        }
+                    }
+                }
+            }
+        }
+        final String keptCategories =
+                categories.contains("all") ? "all" : String.join(",", categories);
+        if (!mDebugLog && !categories.isEmpty()) {
+            arguments.removeIf(a -> a.startsWith("--diagnostics_categories=")
+                    || a.startsWith("--diagnostics-categories="));
+            arguments.add("--diagnostics_categories=" + keptCategories);
+        }
         if (mDebugLog) {
+            // Keep the categories args.txt asked for (native-profiler, for one)
+            // and add logging, instead of dropping them: a profile capture and
+            // a debug log can then run together.
             arguments.removeIf(a -> a.startsWith("--diagnostics") || a.startsWith("--log_level"));
-            diagnosticsSet = false;
             arguments.add("--log_level=info");
+            arguments.add("--diagnostics=true");
+            if (keptCategories.equalsIgnoreCase("all")) {
+                arguments.add("--diagnostics_categories=all");
+            } else if (keptCategories.isEmpty()) {
+                arguments.add("--diagnostics_categories=logging");
+            } else {
+                boolean hasLogging = false;
+                for (String category : keptCategories.split(",")) {
+                    if (category.trim().equalsIgnoreCase("logging")) hasLogging = true;
+                }
+                arguments.add("--diagnostics_categories="
+                        + (hasLogging ? keptCategories : "logging," + keptCategories));
+            }
+            diagnosticsSet = true;
+            // The long-frame report (and the timing it needs) is off in normal
+            // play; a debug log is for diagnosing, so it is always on here.
+            arguments.removeIf(a -> a.startsWith("--gta4_long_frame_report_ms="));
+            arguments.add("--gta4_long_frame_report_ms=70");
+            // Per-phase draw-list time and DC classes (shadow pass research).
+            arguments.removeIf(a -> a.startsWith("--gta4_draw_list_census="));
+            arguments.add("--gta4_draw_list_census=true");
             mDebugLogFile = DebugLog.start(dataRoot);
         }
         if (!diagnosticsSet) {
