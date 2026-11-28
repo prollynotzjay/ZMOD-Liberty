@@ -1,4 +1,6 @@
 #version 450
+// The build uses the compiled copy in texture_detile_cs.h: regenerate it after
+// any change here (the command is at the top of that file).
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
