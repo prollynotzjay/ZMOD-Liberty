@@ -638,6 +638,12 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_frame_limit"},
                     new String[] {"Default", "30 FPS", "40 FPS", "60 FPS", "Unlocked"},
                     new String[] {"30", "40", "60", "0"}),
+            new GraphicsSetting("Fast loading screens",
+                    "Loading screens run without the frame limit (on by default). Turn off to "
+                            + "compare load times",
+                    new String[] {"gta4_unlock_loading_fps"},
+                    new String[] {"Default", "On", "Off"},
+                    new String[] {"true", "false"}),
             new GraphicsSetting("Skip intro",
                     "Skip the legal and logo screens at startup",
                     new String[] {"gta4_skip_intro"},

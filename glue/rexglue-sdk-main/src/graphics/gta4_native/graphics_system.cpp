@@ -286,6 +286,10 @@ REXCVAR_DEFINE_UINT32(gta4_native_texture_create_budget_ms, 0, "GTA IV/Graphics/
 REXCVAR_DEFINE_BOOL(gta4_native_gpu_dxt1_astc, true, "GTA IV/Graphics/Native Renderer",
                     "With gta4_native_gpu_detile and DXT1-as-ASTC: rewrite DXT1 blocks as ASTC in "
                     "the GPU detile shader instead of on the capturing title thread");
+REXCVAR_DEFINE_BOOL(gta4_unlock_loading_fps, true, "GTA IV/Graphics/Display",
+                    "Lift the frame limit while a loading screen is up: the loading screen is "
+                    "drawn as fast as the display allows, in case loading advances per drawn "
+                    "frame (as on the PC version, where frame limiters slow loading)");
 REXCVAR_DEFINE_BOOL(gta4_native_gpu_dxt_decode, true, "GTA IV/Graphics/Native Renderer",
                     "With gta4_native_gpu_detile on GPUs without BC sampling: decode DXT3/DXT5 "
                     "textures to RGBA8 in the GPU detile shader instead of on the capturing "
@@ -39041,7 +39045,15 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         return presenter_written;
       },
       ui::GuestOutputProvenance{
-          .frame_rate_limit = rex::cvar::Query<uint32_t>("gta4_frame_limit"),
+          .frame_rate_limit = [this] {
+            // GTA IV's loading-screen-active byte (gta4_transition_hooks.cpp).
+            constexpr uint32_t kLoadingActiveGlobal = 0x831D5335;
+            if (REXCVAR_GET(gta4_unlock_loading_fps) && memory_) {
+              const auto* loading = memory_->TranslateVirtual<const uint8_t*>(kLoadingActiveGlobal);
+              if (loading && *loading) return 0u;
+            }
+            return rex::cvar::Query<uint32_t>("gta4_frame_limit");
+          }(),
           .producer_backpressure = present.device != 0,
           .tv_session_id = present.diagnostic_tv_session_id,
           .title_present_id = present.diagnostic_present_id,
