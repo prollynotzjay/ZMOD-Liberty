@@ -1,6 +1,6 @@
 # ZMOD Liberty to-do
 
-Milliseconds are per frame on the Redmi K70E (Dimensity 8300, Mali-G615),
+Milliseconds are per frame on the Poco X6 Pro (Dimensity 8300 Ultra, Mali-G615),
 from the run12 simpleperf profile (2026-11-27, before PGO), ±50%.
 
 Two threads set the frame rate; the slower one decides:
