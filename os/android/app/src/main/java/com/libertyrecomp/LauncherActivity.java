@@ -1800,7 +1800,8 @@ public class LauncherActivity extends Activity {
     // Experimental speed settings, kept by the launcher and passed to the game
     // as arguments when it starts (LibertyActivity.applyPerformanceTestArguments).
     private static final String PERF_PREFERENCES = "performance_test";
-    private static final String PERF_SHADOWS_OFF = "sun_shadows_off";
+    private static final String PERF_SHADOWS_OFF = "sun_shadows_off";  // older builds' checkbox
+    private static final String PERF_SHADOW_INTERVAL = "sun_shadow_interval";
     private static final String PERF_HALF_DRAW_DISTANCE = "half_draw_distance";
     private static final String PERF_GPU_TURBO = "gpu_turbo";
     private static final String PERF_SUSTAINED = "sustained_performance";
@@ -1808,6 +1809,12 @@ public class LauncherActivity extends Activity {
     private static final String PERF_SAFE_MODE = "safe_mode";
     private static final String PERF_WATER_REFLECTIONS = "water_reflection_interval";
     private static final String PERF_OTHER_REFLECTIONS = "other_reflection_interval";
+
+    /** Sun shadow interval: 1 every frame, 2-3 every Nth, 0 off (older "off" checkbox: 0). */
+    private int shadowInterval(android.content.SharedPreferences perf) {
+        if (perf.getBoolean(PERF_SHADOWS_OFF, false)) return 0;
+        return perf.getInt(PERF_SHADOW_INTERVAL, 1);
+    }
 
     private android.content.SharedPreferences perfTestPreferences() {
         return getSharedPreferences(PERF_PREFERENCES, Context.MODE_PRIVATE);
@@ -1844,10 +1851,6 @@ public class LauncherActivity extends Activity {
                 "Fixed half draw distance; the dynamic draw distance is turned off.",
                 perf.getBoolean(PERF_HALF_DRAW_DISTANCE, false));
         panel.addView(drawDistance, matchWrap(dp(10)));
-        android.widget.CheckBox shadows = styledCheck("Sun shadows off",
-                "Nothing casts a sun shadow; the shadow map is not drawn.",
-                perf.getBoolean(PERF_SHADOWS_OFF, false));
-        panel.addView(shadows, matchWrap(dp(4)));
         android.widget.CheckBox turbo = styledCheck("GPU turbo",
                 "Keeps the Adreno GPU at its highest clock. More heat and battery use.",
                 perf.getBoolean(PERF_GPU_TURBO, false));
@@ -1868,6 +1871,9 @@ public class LauncherActivity extends Activity {
                 perf.getBoolean(PERF_SAFE_MODE, false));
         panel.addView(safeMode, matchWrap(dp(4)));
 
+        // Every 2nd frame halves the shadow map's recording cost; fast movers'
+        // shadows may lag a frame. Off: nothing casts a sun shadow.
+        RadioGroup shadows = intervalChoice(panel, "Sun shadows", shadowInterval(perf), 3000);
         RadioGroup water = intervalChoice(panel, "Water reflections",
                 perf.getInt(PERF_WATER_REFLECTIONS, 1), 1000);
         RadioGroup other = intervalChoice(panel, "Other reflections (cars, windows)",
@@ -1896,7 +1902,8 @@ public class LauncherActivity extends Activity {
         save.setOnClickListener(v -> {
             perf.edit()
                     .putBoolean(PERF_HALF_DRAW_DISTANCE, drawDistance.isChecked())
-                    .putBoolean(PERF_SHADOWS_OFF, shadows.isChecked())
+                    .putBoolean(PERF_SHADOWS_OFF, false)
+                    .putInt(PERF_SHADOW_INTERVAL, checkedInterval(shadows, 3000))
                     .putBoolean(PERF_GPU_TURBO, turbo.isChecked())
                     .putBoolean(PERF_SUSTAINED, sustained.isChecked())
                     .putBoolean(PERF_THERMAL_GUARD, thermalGuard.isChecked())
@@ -1996,7 +2003,8 @@ public class LauncherActivity extends Activity {
                 Intent intent = new Intent(this, LibertyActivity.class);
                 if (debugLog) intent.putExtra(LibertyActivity.EXTRA_DEBUG_LOG, true);
                 android.content.SharedPreferences perf = perfTestPreferences();
-                intent.putExtra(LibertyActivity.EXTRA_SHADOWS_OFF, perf.getBoolean(PERF_SHADOWS_OFF, false));
+                intent.putExtra(LibertyActivity.EXTRA_SHADOWS_OFF, false);
+                intent.putExtra(LibertyActivity.EXTRA_SHADOW_INTERVAL, shadowInterval(perf));
                 intent.putExtra(LibertyActivity.EXTRA_HALF_DRAW_DISTANCE,
                         perf.getBoolean(PERF_HALF_DRAW_DISTANCE, false));
                 intent.putExtra(LibertyActivity.EXTRA_GPU_TURBO, perf.getBoolean(PERF_GPU_TURBO, false));
