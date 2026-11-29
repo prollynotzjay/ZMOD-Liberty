@@ -235,6 +235,52 @@ mismatches proves the walk and the R2 layouts), then mode 1 (same image).
 Stage 2 replaces `sub_828C42F0`'s per-geometry D3D path with one compact
 command; that is where the ~6 µs per draw goes.
 
+**Stage 2 design (read from the code, 2026-11-29).** Today each shadow caster
+runs, per geometry:
+
+```
+sub_828C42F0(model, g)  -> geometry vtable slot 2 = sub_828E7000
+sub_828E7000(geometry)  -> buffers: +72 double-buffer flag (index from
+                           0x831C6214), vertex buffer +12/+16, index buffer
+                           +28/+32, declaration +4, index count +44,
+                           primitive type u16 +54; +68 a second stream
+                           (sub_828BEA58 / sub_828BEAA8 around the draw)
+sub_828BFC00(prim, decl, vb, ib, count)
+  -> SetVertexDeclaration sub_82A42930 (skipped when unchanged, 0x831C2470)
+  -> SetIndices sub_82A3B7B0, SetStreamSource(0) sub_82A3B690
+  -> DrawIndexedPrimitive sub_82A3E348 (hooked): ConsumeNativeDrawDirtyState,
+     SubmitNativeCommand -> SubmitTitleCommand -> ValidateAndCopyCommand
+```
+
+`ValidateAndCopyCommand` (graphics_system.cpp, draw branch) then, for every
+draw: builds the constant delta from the dirty words, decodes and hashes the
+fixed-function state, captures 4 render targets and the depth surface, every
+vertex stream and the index buffer (`CaptureBufferResource`), the shaders'
+texture usage and each used texture fetch and texture. For a shadow caster
+only the world matrices (c0-c15, written by `sub_828BD250`), the declaration,
+the vertex and index buffers and the index count differ from the previous
+caster; everything else is identical.
+
+So stage 2 is a new command type, `kDrawShadowCaster`: matrices, declaration
+handle, vertex buffer handle and stride, index buffer handle, primitive type,
+index count. The producer reuses the previous full draw's decoded state
+(fixed function, targets, textures, shader usage: none change inside the
+override pass) and captures only the two buffers; the recorder binds the
+buffers, writes c0-c15 into its constant state and draws with the pipeline
+the override pass bound. The native loop builds it directly, skipping
+`sub_828C42F0`, `sub_828E7000`, `sub_828BFC00`, the D3D runtime calls and
+the matrix setter's translated math. Fallback to stage 1 for anything else:
++72 double-buffered or +68 two-stream geometry, a declaration change the
+capture has not seen, a non-shadow override shader.
+
+Order: (a) a CPU check on the phone that the device state really is constant
+across a shadow list's casters (log the dirty words per draw in mode 2);
+(b) the command and the producer's reuse; (c) the recorder side; (d) a
+`gta4_native_draw_path=3` mode. A cheaper middle step is possible inside the
+capture alone, with no new command: a draw whose dirty words touch only
+c0-c15 and the vertex input reuses the previous draw's decoded state. That
+helps every pass, not just shadows, and is worth measuring first.
+
 1. **R1-R4** (one or two sessions): the function map, object layouts and
    first slice, written into this document.
 2. **T1** (a day, plus one run of yours on the PC): Windows build working.
