@@ -3,6 +3,8 @@
 #include "core/font_atlas.h"
 #include "native_profile_labels.h"
 #include "graphics_system.h"
+
+#include <rex/graphics/gta4_native/sun_shadow_skip.h>
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <pthread.h>
@@ -216,6 +218,10 @@ REXCVAR_DEFINE_UINT32(gta4_native_shadow_interval, 1, "GTA IV/Graphics/Shadows",
                       "frames keep the previous map, so fast movers' shadows may lag. 0 = off: "
                       "the map is only cleared, so nothing casts a sun shadow")
     .range(0, 4);
+REXCVAR_DEFINE_BOOL(gta4_reflection_cpu_skip, true, "GTA IV/Graphics/Reflections",
+                    "Apply the water and environment reflection intervals in the title hooks: "
+                    "on skipped frames the game's reflection draws do not run at all (saves "
+                    "render thread time), instead of being drawn and then dropped here");
 REXCVAR_DEFINE_UINT32(gta4_native_environment_reflection_interval, 1, "GTA IV/Graphics/Reflections",
                       "Re-render the environment (vehicle) reflection every N frames; the cubemap "
                       "keeps its previous capture in between. 0 = off: only the clear remains")
@@ -308,6 +314,9 @@ REXCVAR_DEFINE_BOOL(gta4_native_upload_memo_first, true, "GTA IV/Graphics/Native
 // Every draw captured every vertex stream slot holding a buffer, including
 // stale ones left by earlier draws; the recorder binds only the streams the
 // declaration's elements read (GetRequiredVertexStreams).
+REXCVAR_DEFINE_BOOL(gta4_native_capture_timing, false, "GTA IV/Diagnostics",
+                    "Log every 10 s where the title commands' capture time goes (lock, copy, "
+                    "texture protection, queueing), per draw and for the other commands");
 REXCVAR_DEFINE_BOOL(gta4_native_capture_declared_streams, false, "GTA IV/Graphics/Native Renderer",
                     "Capture only the vertex streams the current declaration reads (a buffer "
                     "capture per stream less for stale slots)");
@@ -4254,13 +4263,60 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
       (g_native_profile_transport_active.load(std::memory_order_acquire) ||
        g_native_profile_capture_requested.load(std::memory_order_acquire));
   const uint64_t capture_begin = profile_transport ? profile::CpuTick() : 0;
+  const bool capture_timing = REXCVAR_GET(gta4_native_capture_timing);
+  const uint64_t timing_lock_begin = capture_timing ? rex::chrono::Clock::QueryHostTickCount() : 0;
   std::unique_lock capture_lock(command_capture_mutex_);
   const uint64_t capture_acquired = profile_transport ? profile::CpuTick() : 0;
+  if (capture_timing)
+    producer_capture_timing_.lock_wait +=
+        rex::chrono::Clock::QueryHostTickCount() - timing_lock_begin;
+  // Per processed command (below): the sections' ticks, added when it ends.
+  struct CaptureTimingScope {
+    ProducerCaptureTiming* timing = nullptr;
+    uint64_t begin = 0, mark = 0;
+    bool draw = false, coalesced = false;
+    uint64_t validate = 0, temporal = 0, protection = 0, publish = 0;
+    uint64_t Lap() {
+      const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+      const uint64_t lap = now - mark;
+      mark = now;
+      return lap;
+    }
+    ~CaptureTimingScope() {
+      if (!timing) return;
+      const uint64_t total = rex::chrono::Clock::QueryHostTickCount() - begin;
+      if (coalesced) ++timing->coalesced;
+      if (!draw) {
+        ++timing->others;
+        timing->other_total += total;
+        return;
+      }
+      ++timing->draws;
+      timing->draw_total += total;
+      timing->validate += validate;
+      timing->temporal += temporal;
+      timing->protection += protection;
+      timing->publish += publish;
+      if (publish) ++timing->publishes;
+    }
+  };
   // One title command through capture and queue. A mode 5 batch (below) runs
   // it for each command it expands into, all under this one lock.
   const auto process = [&](const void* item, size_t item_size) -> bool {
   const void* title_command = item;
   size_t title_command_size = item_size;
+  CaptureTimingScope timing_scope;
+  if (capture_timing) {
+    timing_scope.timing = &producer_capture_timing_;
+    timing_scope.begin = timing_scope.mark = rex::chrono::Clock::QueryHostTickCount();
+    if (title_command_size >= sizeof(CommandHeader)) {
+      CommandHeader peek{};
+      std::memcpy(&peek, title_command, sizeof(peek));
+      timing_scope.draw = peek.type == CommandType::kDrawPrimitive ||
+                          peek.type == CommandType::kDrawPrimitiveUp ||
+                          peek.type == CommandType::kDrawIndexedPrimitive;
+    }
+  }
   // Native draw path mode 4: the shadow template stays valid only while shadow
   // casters and their vertex input follow it; anything else may change state
   // the reused fields depend on (shaders, targets, textures, other draws that
@@ -4284,6 +4340,7 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   if (!phone_envelope && !tv_envelope && !fire_envelope && !profile_transport &&
       REXCVAR_GET(gta4_native_coalesce_state_commands) &&
       CoalesceStateCommand(title_command, title_command_size)) {
+    timing_scope.coalesced = true;
     return true;
   }
   if (!phone_envelope && !tv_envelope && !fire_envelope && !profile_transport &&
@@ -4292,7 +4349,10 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   }
   auto native_command_owner = native_command_pool_.Make();
   NativeCommand& native_command = *native_command_owner;
-  if (!ValidateAndCopyCommand(title_command, title_command_size, native_command)) {
+  if (capture_timing) timing_scope.Lap();
+  const bool validated = ValidateAndCopyCommand(title_command, title_command_size, native_command);
+  if (capture_timing) timing_scope.validate = timing_scope.Lap();
+  if (!validated) {
     if (phone_envelope) {
       PhoneTraceLog("native-reject", fmt::format("run={} event={} reason=validation",
                                                   phone_context.run, phone_context.event));
@@ -4314,6 +4374,7 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
         CommandDevice(native_command.type, title_command));
   }
   native_command.gpu_pass_origin = gpu_pass_origin;
+  if (capture_timing) timing_scope.temporal = timing_scope.Lap();
   if (phone_envelope) {
     native_command.phone_trace = std::make_shared<PhoneTraceContext>(phone_context);
   }
@@ -4340,8 +4401,10 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   // State absorbed since the previous queued command travels with this one.
   if (!producer_pending_state_.empty()) native_command.pending_state.swap(producer_pending_state_);
   producer_pending_state_.clear();
+  if (capture_timing) timing_scope.Lap();
   CollectTextureProtection(native_command);
   QueueTextureProtection(native_command, true);
+  if (capture_timing) timing_scope.protection = timing_scope.Lap();
   if (stageable && !phone_envelope && !tv_envelope && !fire_envelope && !profile_transport &&
       REXCVAR_GET(gta4_native_stage_draw_commands)) {
     staged_draw_commands_.push_back(std::move(native_command_owner));
@@ -4350,6 +4413,14 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     }
   }
   bool wake_worker = false;
+  struct PublishLap {
+    CaptureTimingScope& scope;
+    bool on;
+    ~PublishLap() {
+      if (on) scope.publish = scope.Lap();
+    }
+  } publish_lap{timing_scope, capture_timing};
+  if (capture_timing) timing_scope.Lap();
   {
     const uint64_t queue_lock_begin = profile_transport ? profile::CpuTick() : 0;
     std::unique_lock lock = LockWithSpin(render_mutex_);
@@ -4435,6 +4506,27 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   CommandHeader dispatch_header{};
   if (title_command_size >= sizeof(dispatch_header)) {
     std::memcpy(&dispatch_header, title_command, sizeof(dispatch_header));
+  }
+  if (capture_timing) {
+    ProducerCaptureTiming& t = producer_capture_timing_;
+    const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+    const uint64_t frequency = rex::chrono::Clock::QueryHostTickFrequency();
+    if (!t.window_begin) t.window_begin = now;
+    if (frequency && now - t.window_begin >= frequency * 10 && t.draws) {
+      const double seconds = double(now - t.window_begin) / double(frequency);
+      const double ms = 1e3 / double(frequency) / seconds;  // ticks -> ms per second
+      const double us = 1e6 / double(frequency) / double(t.draws);  // ticks -> us per draw
+      REXLOG_INFO(
+          "gta4-native-capture-timing: draws/s={:.0f} others/s={:.0f} coalesced/s={:.0f} "
+          "ms/s: draws={:.1f} others={:.1f} lock-wait={:.1f} | us/draw: total={:.2f} "
+          "validate={:.2f} temporal={:.2f} protection={:.2f} publish={:.2f} (publishes/s={:.0f})",
+          double(t.draws) / seconds, double(t.others) / seconds, double(t.coalesced) / seconds,
+          double(t.draw_total) * ms, double(t.other_total) * ms, double(t.lock_wait) * ms,
+          double(t.draw_total) * us, double(t.validate) * us, double(t.temporal) * us,
+          double(t.protection) * us, double(t.publish) * us, double(t.publishes) / seconds);
+      t = {};
+      t.window_begin = now;
+    }
   }
   if (dispatch_header.type != CommandType::kDrawShadowBatch) {
     return process(title_command, title_command_size);
@@ -4810,11 +4902,19 @@ bool Gta4NativeGraphicsSystem::SkipShadowCapture(const void* command, size_t com
   // Off (0): the map's draws are left out every frame; its clear and resolve
   // still run, so it holds the cleared value (no sun shadow).
   const uint32_t interval = REXCVAR_GET(gta4_native_shadow_interval);
-  if (interval == 1 || command_size < sizeof(CommandHeader)) return false;
+  if (interval == 1) {
+    if (sun_shadow_frame_skipped.load(std::memory_order_relaxed))
+      sun_shadow_frame_skipped.store(false, std::memory_order_relaxed);
+    return false;
+  }
+  if (command_size < sizeof(CommandHeader)) return false;
   CommandHeader header;
   std::memcpy(&header, command, sizeof(header));
   if (header.type == CommandType::kPresent) {
     ++producer_shadow_frame_;
+    // The next frame's choice, for the hooks' caster skip (sun_shadow_skip.h).
+    sun_shadow_frame_skipped.store(interval == 0 || producer_shadow_frame_ % interval != 0,
+                                   std::memory_order_relaxed);
     return false;
   }
   const bool draw = header.type == CommandType::kDrawPrimitive ||
@@ -4845,6 +4945,7 @@ bool Gta4NativeGraphicsSystem::SkipShadowCapture(const void* command, size_t com
       const SurfaceDescriptor depth = CaptureSurfaceDescriptor(depth_handle);
       if (depth.width < 512 || depth.width != depth.height) return false;
       producer_shadow_depth_handle_ = depth_handle;
+      sun_shadow_depth_handle.store(depth_handle, std::memory_order_relaxed);
     }
   } else if (off || depth_handle != producer_shadow_depth_handle_) {
     return false;  // clears always run when off
@@ -32410,8 +32511,11 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   }
   const uint32_t debug_skip_gpu_range = REXCVAR_GET(gta4_native_debug_skip_gpu_range);
   const uint32_t water_reflection_interval = REXCVAR_GET(gta4_native_water_reflection_interval);
-  bool skip_water_reflection =
-      water_reflection_interval > 1 && submitted_frame % water_reflection_interval != 0;
+  // With gta4_reflection_cpu_skip the hooks apply the intervals (the skipped
+  // frames' reflection commands never arrive); off (0) is still applied here.
+  const bool hooks_skip_reflections = REXCVAR_GET(gta4_reflection_cpu_skip);
+  bool skip_water_reflection = !hooks_skip_reflections && water_reflection_interval > 1 &&
+                               submitted_frame % water_reflection_interval != 0;
   // A13: the water reflection only feeds the scene water. Skip it in frames
   // without water draws; when the water is drawn but occlusion queries found
   // it all hidden for two completed frames, refresh it only every 8th frame.
@@ -32480,7 +32584,8 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   const uint32_t shadow_min_indices =
       diagnostic_frame ? 0u : REXCVAR_GET(gta4_native_shadow_min_indices);
   const bool skip_environment_reflection =
-      environment_reflection_interval > 1 && submitted_frame % environment_reflection_interval != 0;
+      !hooks_skip_reflections && environment_reflection_interval > 1 &&
+      submitted_frame % environment_reflection_interval != 0;
   // Interval 0 turns a pass off: its draws are dropped every frame but its
   // clears and resolves still run, so its texture holds the cleared value
   // (no sun shadow, a plain reflection) instead of stale or undefined data.

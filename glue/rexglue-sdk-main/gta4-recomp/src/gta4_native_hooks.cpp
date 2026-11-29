@@ -37,6 +37,7 @@
 #include <rex/graphics/gta4_native/shadow_distance_util.h>
 #include <rex/graphics/gta4_native/surface_view.h>
 #include <rex/graphics/gta4_native/title_commands.h>
+#include <rex/graphics/gta4_native/sun_shadow_skip.h>
 #include <rex/graphics/gta4_native/temporal_commands.h>
 #include "../../src/graphics/gta4_metal/temporal/projection.h"
 #include "../../src/graphics/gta4_metal/temporal/history.h"
@@ -67,6 +68,9 @@ REXCVAR_DECLARE(std::string, gta4_reflection_resolution);
 REXCVAR_DECLARE(std::string, gta4_reflection_resolution_cap);
 REXCVAR_DECLARE(std::string, gta4_mirror_reflection_resolution);
 REXCVAR_DECLARE(std::string, gta4_water_reflection_resolution);
+REXCVAR_DECLARE(uint32_t, gta4_native_water_reflection_interval);
+REXCVAR_DECLARE(uint32_t, gta4_native_environment_reflection_interval);
+REXCVAR_DECLARE(bool, gta4_reflection_cpu_skip);
 REXCVAR_DECLARE(std::string, gta4_environment_reflection_resolution);
 REXCVAR_DECLARE(std::string, gta4_reflection_aa);
 REXCVAR_DECLARE(std::string, gta4_reflection_capture_distance);
@@ -3406,6 +3410,99 @@ bool CaptureNativeCommand(const Command& command) {
   return true;
 }
 
+// Reflection intervals at the producer (gta4_reflection_cpu_skip). The water
+// and environment reflection intervals used to be applied by the recorder: the
+// game drew the reflection every frame and the recorder dropped its commands on
+// the skipped frames, saving GPU time only. Here the frames are counted at the
+// title's presents; on a skipped frame the draws, clears and resolves aimed at
+// the family's registered surfaces are not submitted (the reflection texture
+// keeps the previous capture, as before), and the game's own draw commands for
+// them return early (SkipCasterDraw below), which saves the render thread's
+// time as well. Interval 0 (off) drops only the draws; the clears and resolves
+// still run, so the texture holds the cleared value.
+namespace reflection_skip {
+enum class Mode { kNone, kDraws, kAll };
+struct Slot {
+  std::atomic<uint32_t> handle{0};
+  std::atomic<uint32_t> family{0};
+  const char* name = nullptr;  // GetReflectionResourceName's literal
+};
+std::array<Slot, 16> slots;
+std::mutex slots_mutex;
+std::atomic<uint8_t*> guest_base{nullptr};
+std::atomic<uint64_t> frame{0};
+std::atomic<uint64_t> dropped{0};
+
+void Register(uint8_t* base, const char* name, ReflectionFamily family, uint32_t surface) {
+  if (family != ReflectionFamily::kWater && family != ReflectionFamily::kEnvironment) return;
+  guest_base.store(base, std::memory_order_relaxed);
+  std::lock_guard lock(slots_mutex);
+  Slot* chosen = nullptr;
+  for (Slot& slot : slots) {
+    if (slot.name == name) {
+      chosen = &slot;  // re-created (a resolution change): replace its surface
+      break;
+    }
+    if (!slot.name && !chosen) chosen = &slot;
+  }
+  if (!chosen) return;
+  chosen->name = name;
+  chosen->family.store(uint32_t(family), std::memory_order_relaxed);
+  chosen->handle.store(surface, std::memory_order_release);
+}
+
+Mode FamilyMode(uint32_t family) {
+  if (!REXCVAR_GET(gta4_reflection_cpu_skip)) return Mode::kNone;
+  const uint32_t interval =
+      family == uint32_t(ReflectionFamily::kWater)
+          ? REXCVAR_GET(gta4_native_water_reflection_interval)
+          : REXCVAR_GET(gta4_native_environment_reflection_interval);
+  if (interval == 1) return Mode::kNone;
+  if (interval == 0) return Mode::kDraws;
+  return frame.load(std::memory_order_relaxed) % interval != 0 ? Mode::kAll : Mode::kNone;
+}
+
+Mode SurfaceMode(uint32_t handle) {
+  if (!handle) return Mode::kNone;
+  for (const Slot& slot : slots) {
+    if (slot.handle.load(std::memory_order_acquire) == handle)
+      return FamilyMode(slot.family.load(std::memory_order_relaxed));
+  }
+  return Mode::kNone;
+}
+
+// The device's colour target 0 and depth surface (as SkipShadowCapture reads them).
+Mode DeviceMode(uint8_t* base, uint32_t device) {
+  if (!base || !device) return Mode::kNone;
+  const Mode color = SurfaceMode(LoadU32(base, device + 12432));
+  if (color != Mode::kNone) return color;
+  return SurfaceMode(LoadU32(base, device + 12448));
+}
+
+template <typename Command>
+bool Drop(const Command& command) {
+  using namespace rex::graphics::gta4_native;
+  if constexpr (std::is_same_v<Command, PresentCommand>) {
+    frame.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  } else if constexpr (std::is_same_v<Command, DrawPrimitiveCommand> ||
+                       std::is_same_v<Command, DrawPrimitiveUpCommand> ||
+                       std::is_same_v<Command, DrawIndexedPrimitiveCommand>) {
+    if (DeviceMode(guest_base.load(std::memory_order_relaxed), command.device) == Mode::kNone)
+      return false;
+  } else if constexpr (std::is_same_v<Command, ClearCommand>) {
+    if (DeviceMode(guest_base.load(std::memory_order_relaxed), command.device) != Mode::kAll)
+      return false;
+  } else if constexpr (std::is_same_v<Command, ResolveCommand>) {
+    if (SurfaceMode(command.source.handle) != Mode::kAll) return false;
+  } else {
+    return false;
+  }
+  dropped.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+}  // namespace reflection_skip
+
 template <typename Command>
 bool SubmitNativeCommand(const Command& command) {
   uint32_t help_device = 0;
@@ -3414,6 +3511,7 @@ bool SubmitNativeCommand(const Command& command) {
     GTA4_HelpTraceNativeSubmission(uint32_t(command.header.type), help_device, true, true);
     return true;
   }
+  if (reflection_skip::Drop(command)) return true;
   if (auto* graphics = GetNativeGraphicsSystem()) {
     uint32_t phone_device = 0;
     if constexpr (requires { command.device; }) phone_device = command.device;
@@ -6361,6 +6459,7 @@ extern "C" void sub_828DC7F0(PPCContext& ctx, uint8_t* base) {
       return;
     }
 
+    reflection_skip::Register(base, reflection.name, reflection.family, command.surface);
     REXLOG_INFO(
         "gta4-native-reflection: registered name={} family={} role={} logical={}x{} "
         "physical={}x{} sample-override={} wrapper={:08X} surface={:08X} texture={:08X}",
@@ -7712,3 +7811,71 @@ bool SubmitShadowBatch(uint8_t* base, uint32_t device,
 }
 
 }  // namespace gta4::native_draw_path
+
+// Sun shadow caster skip: on the frames the shadow interval keeps the previous
+// sun shadow map (sun_shadow_skip.h), the game's entity, fragment, player and
+// ped prop draw commands aimed at that map return without running. Before,
+// the game drew every caster and the capture dropped the draws, so a shadow
+// interval of 2 saved GPU time but none of the render thread's (the shadow
+// phase is ~9 ms of it a frame on the Dimensity 8300). Lamp shadow maps are
+// other surfaces and keep drawing.
+REXCVAR_DEFINE_BOOL(gta4_shadow_cpu_skip, true, "GTA IV/Graphics/Shadows",
+                    "With a sun shadow interval over 1, also skip the game's own shadow caster "
+                    "work on the frames that keep the previous map (saves render thread time)");
+
+namespace {
+std::atomic<uint64_t> g_sun_casters_skipped{0};
+
+std::atomic<uint64_t> g_reflection_draws_skipped{0};
+
+bool SunShadowSkipped(uint8_t* base, uint32_t device) {
+  using namespace rex::graphics::gta4_native;
+  if (!sun_shadow_frame_skipped.load(std::memory_order_relaxed)) return false;
+  if (!REXCVAR_GET(gta4_shadow_cpu_skip)) return false;
+  const uint32_t handle = sun_shadow_depth_handle.load(std::memory_order_relaxed);
+  // As SkipShadowCapture tells the sun map: depth only, into that surface.
+  return handle && LoadU32(base, device + 12432) == 0 && LoadU32(base, device + 12448) == handle;
+}
+
+void LogSkip(std::atomic<uint64_t>& counter, const char* what) {
+  const uint64_t skipped = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (skipped == 1 || !(skipped % 100000))
+    REXLOG_INFO("gta4-cpu-skip: {} {} draw commands skipped (reflection commands dropped: {})",
+                skipped, what, reflection_skip::dropped.load(std::memory_order_relaxed));
+}
+
+// A cached list being recorded must see every command, so nothing is skipped
+// while one is.
+bool SkipCasterDraw(uint8_t* base) {
+  if (g_active_native_capture.active) return false;
+  const uint32_t device = LoadU32(base, kDeferredDeviceGlobal);
+  if (!device) return false;
+  if (SunShadowSkipped(base, device)) {
+    LogSkip(g_sun_casters_skipped, "sun shadow");
+    return true;
+  }
+  if (reflection_skip::DeviceMode(base, device) != reflection_skip::Mode::kNone) {
+    LogSkip(g_reflection_draws_skipped, "reflection");
+    return true;
+  }
+  return false;
+}
+}  // namespace
+
+// CDrawEntityDC, CDrawFragTypeDC, CDrawPlayerDC, CDrawPedPropsDC::vf1 (Execute).
+extern "C" void sub_821BB6D8(PPCContext& ctx, uint8_t* base) {
+  if (SkipCasterDraw(base)) return;
+  __imp__sub_821BB6D8(ctx, base);
+}
+extern "C" void sub_821BC450(PPCContext& ctx, uint8_t* base) {
+  if (SkipCasterDraw(base)) return;
+  __imp__sub_821BC450(ctx, base);
+}
+extern "C" void sub_821BBB70(PPCContext& ctx, uint8_t* base) {
+  if (SkipCasterDraw(base)) return;
+  __imp__sub_821BBB70(ctx, base);
+}
+extern "C" void sub_821BBDA8(PPCContext& ctx, uint8_t* base) {
+  if (SkipCasterDraw(base)) return;
+  __imp__sub_821BBDA8(ctx, base);
+}

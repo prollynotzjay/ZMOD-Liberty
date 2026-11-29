@@ -10,6 +10,9 @@
 #include <string>
 #include <vector>
 
+#include <climits>
+
+#include <jni.h>
 #include <unistd.h>
 
 #include <imgui.h>
@@ -127,7 +130,12 @@ double ResidentMegabytes() {
   return double(resident) * double(sysconf(_SC_PAGESIZE)) / (1024.0 * 1024.0);
 }
 
+// Tenths of a degree from Android's battery broadcast (LibertyActivity).
+std::atomic<int> g_battery_tenths{INT_MIN};
+
 double BatteryCelsius() {
+  const int tenths = g_battery_tenths.load(std::memory_order_relaxed);
+  if (tenths != INT_MIN) return tenths / 10.0;
   // Some devices (Xiaomi HyperOS) deny apps this file; every attempt then logs
   // an SELinux "avc: denied" audit (about 440 per 4 minutes). Stop after the
   // first failure.
@@ -263,3 +271,8 @@ void DrawPerfOverlay(ImDrawList* draw, ImFont* font, float width, float height) 
 }
 
 }  // namespace gta4::android
+
+extern "C" JNIEXPORT void JNICALL Java_com_libertyrecomp_LibertyActivity_nativeSetBatteryTemperature(
+    JNIEnv*, jclass, jint tenths) {
+  gta4::android::g_battery_tenths.store(int(tenths), std::memory_order_relaxed);
+}

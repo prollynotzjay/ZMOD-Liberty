@@ -2060,6 +2060,14 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     uint64_t total = 0, constants = 0, fixed_and_targets = 0, buffers = 0, textures = 0;
   };
   ProducerShadowStats producer_shadow_stats_;  // command_capture_mutex_
+  // gta4_native_capture_timing: where a title command's capture time goes.
+  struct ProducerCaptureTiming {
+    uint64_t window_begin = 0;
+    uint64_t draws = 0, others = 0, coalesced = 0;
+    uint64_t draw_total = 0, other_total = 0, lock_wait = 0;
+    uint64_t validate = 0, temporal = 0, protection = 0, publish = 0, publishes = 0;
+  };
+  ProducerCaptureTiming producer_capture_timing_;  // command_capture_mutex_
   // Streams each registered vertex declaration reads (a bit per stream), for
   // gta4_native_capture_declared_streams.
   std::unordered_map<uint32_t, uint32_t> producer_declaration_streams_;  // command_capture_mutex_

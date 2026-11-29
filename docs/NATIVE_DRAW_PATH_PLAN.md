@@ -321,6 +321,43 @@ Vulkan consumer. Stage 2 for shadows stays the near-term route, built on the
 copied `scene/` types (its command becomes one `scene` packet), so a later
 switch to upstream's producer keeps the Vulkan side.
 
+## Where the time really goes, and the change of plan (2026-11-30)
+
+Runs 24-25 (build 39750ab, mode 5): the render thread is busy the whole second
+(the phases add up to ~1000 ms/s). Per second: shadows ~280 ms, G-buffer ~210,
+DrawScene ~135, water reflection ~70, lights 40-87, environment reflection ~30,
+phase 26 (present wait) 55-100.
+
+In the shadow phase, mode 5 measured 4.9-5.8 us per geometry, of which
+4.9-5.8 us is **our capture** (SubmitTitleCommand), i.e. ~96%; the game's own
+code is the rest. The capture's own timer covers only 2.1 us of it (constants
+0.4, fixed state and targets 0.3, buffers 1.2-1.4, textures 0.1); the other
+~2.8 us is outside ValidateAndCopyCommand. At ~90k draws a second over all
+passes, the capture is likely ~40% of the render thread.
+
+So steps 4 and 5 as planned (native walks of the scene, peds, water) would
+save little: they cut the game's part, and the game's part is the small one.
+The plan changes to:
+
+1. **Skip work that is thrown away.** The shadow, water and environment
+   reflection intervals were applied after the capture (the shadow) or by the
+   recorder (the reflections), so the capture's cost was paid for frames that
+   were then dropped. Now (this build):
+   - the water and environment reflection intervals are applied in the title
+     hooks (`gta4_reflection_cpu_skip`, on): on a skipped frame the draws,
+     clears and resolves aimed at the family's surfaces are not submitted, and
+     the game's entity/fragment/player/ped prop draw commands for them return
+     early. Interval 0 (off) drops the draws only, as before;
+   - with sun shadows off (or an interval over 1), the game's caster draw
+     commands into the sun map return early as well (`gta4_shadow_cpu_skip`,
+     on). Lamp shadow maps keep drawing.
+2. **Measure the capture.** `gta4_native_capture_timing` (on with Play (Debug
+   Log)) logs `gta4-native-capture-timing:` every 10 s: draws and other
+   commands per second, their ms/s, the capture lock wait, and per draw:
+   validate (ValidateAndCopyCommand), temporal, texture protection, publish.
+3. **Then cut the biggest capture section** for every draw, which helps every
+   pass at once (the scenery, peds, water and reflections of steps 4 and 5).
+
 ## 5. Build order
 
 **Status (2026-11-29).** Stage 1 of the shadow slice is in

@@ -1,9 +1,12 @@
 package com.libertyrecomp;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.IntentFilter;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.res.AssetManager;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.system.ErrnoException;
@@ -87,6 +90,23 @@ public class LibertyActivity extends SDLActivity {
     static final String EXTRA_WATER_REFLECTION_INTERVAL = "perf_water_reflection_interval";
     static final String EXTRA_OTHER_REFLECTION_INTERVAL = "perf_other_reflection_interval";
     private boolean mDebugLog;
+    private BroadcastReceiver mBatteryReceiver;
+
+    /** The overlay's temperature, in tenths of a degree C (android_perf_overlay.cpp). */
+    static native void nativeSetBatteryTemperature(int tenths);
+
+    // HyperOS denies apps /sys/class/power_supply/battery/temp; the battery
+    // broadcast needs no permission and carries the same reading.
+    private void sendBatteryTemperature(Intent battery) {
+        if (battery == null) return;
+        int tenths = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+        if (tenths == Integer.MIN_VALUE) return;
+        try {
+            nativeSetBatteryTemperature(tenths);
+        } catch (UnsatisfiedLinkError e) {
+            // The game library failed to load; SDL shows its own error.
+        }
+    }
     private File mDebugLogFile;
 
     @Override
@@ -95,6 +115,15 @@ public class LibertyActivity extends SDLActivity {
         super.onCreate(savedInstanceState);
         // A controller-driven game sends no touch events for minutes at a time.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        mBatteryReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent battery) {
+                sendBatteryTemperature(battery);
+            }
+        };
+        // Sticky: the call returns the last reading at once.
+        sendBatteryTemperature(registerReceiver(mBatteryReceiver,
+                new IntentFilter(Intent.ACTION_BATTERY_CHANGED)));
         // Steady clocks the device can hold, instead of peaks followed by
         // throttling (only where the device supports it).
         Intent intent = getIntent();
@@ -216,6 +245,19 @@ public class LibertyActivity extends SDLActivity {
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
         super.setOrientationBis(w, h, resizable, "LandscapeLeft LandscapeRight");
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mBatteryReceiver != null) {
+            try {
+                unregisterReceiver(mBatteryReceiver);
+            } catch (IllegalArgumentException e) {
+                // Not registered.
+            }
+            mBatteryReceiver = null;
+        }
+        super.onDestroy();
     }
 
     @Override
@@ -377,6 +419,9 @@ public class LibertyActivity extends SDLActivity {
             // Per-phase draw-list time and DC classes (shadow pass research).
             arguments.removeIf(a -> a.startsWith("--gta4_draw_list_census="));
             arguments.add("--gta4_draw_list_census=true");
+            // Where each title command's capture time goes.
+            arguments.removeIf(a -> a.startsWith("--gta4_native_capture_timing="));
+            arguments.add("--gta4_native_capture_timing=true");
             mDebugLogFile = DebugLog.start(dataRoot);
         }
         if (!diagnosticsSet) {
