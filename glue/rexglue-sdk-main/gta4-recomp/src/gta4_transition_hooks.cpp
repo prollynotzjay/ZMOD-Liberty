@@ -250,8 +250,9 @@ void Record(uint8_t* base, const Pending& pending, uint64_t draws, uint64_t tick
                 p.lists / seconds, p.dcs / seconds, p.draws / seconds,
                 1000.0 * double(p.ticks) / double(frequency) / seconds, p.unwalked);
   }
-  // Shadow (21) and reflections (17, 19, 20, 36): their top DC classes.
-  for (const uint32_t wanted : {21u, 17u, 19u, 20u, 36u}) {
+  // Shadow (21), reflections (17, 19, 20, 36) and phase 26 (no draws, yet
+  // ~7.6 ms a frame in run15: work or a wait?): their top DC classes.
+  for (const uint32_t wanted : {21u, 17u, 19u, 20u, 36u, 26u}) {
     std::vector<std::pair<uint64_t, uint32_t>> top;
     for (const auto& [key, count] : classes)
       if ((key >> 32) == wanted) top.emplace_back(count, uint32_t(key));
