@@ -220,6 +220,35 @@ Until then, every check runs on the phone.
 - The phone is still needed for speed: the Mali driver and ARM cores behave
   differently from an RTX 4050. Use it at milestones, not for every fix.
 
+## Upstream's native scene path (checked 2026-11-29)
+
+OZORDI/LibertyRecomp (this fork's source) landed the same idea upstream:
+`b9db18242` "Integrate native scene rendering" (226 files, +25k lines) and
+`effc58146` (2026-11-29). The title side, `gta4-recomp/src/gta4_scene_*`
+(producer, models, level1, phases, materials, identity, visibility, ...),
+evaluates RAGE's model passes itself and builds scene packets: "No title
+draw/state packet crosses the native scene ABI" (`gta4_scene_producer.h`,
+with `DrawCompiled` / `DrawMesh` at the model pass, i.e. level B). Shared
+packet and pass-graph types are in `src/graphics/gta4_native/scene/`, with
+unit tests under `tools/tests/scene_*`.
+
+But only the Metal renderer consumes it (`gta4_metal/scene_*.mm`; the producer
+rejects with "Metal capture" when `SubmitTitleScene` fails). Upstream's
+Vulkan `graphics_system.cpp` only unpacks the scene context envelope; on
+Vulkan, and so on Android, everything still goes through the D3D capture.
+Their shadow work of 2026-11-28/29 is Metal too (sun lighting pass, PCF radii
+scaled to the map size; "Vulkan ... unchanged"), except `29d7a155c`: the
+shadow distance scale defaulting to 2.0 broke sun shadows, now default 1.0
+and clamped. This fork's code default is still 2.0; `default_args.txt` sets
+1.0.
+
+So the cheaper route to level B may be porting upstream's producer and
+writing a Vulkan consumer of its packets, instead of finishing stage 2 here.
+Open questions before deciding: how far upstream's renderer layout (now
+`core/`, `draw_state.h`, `scene/`) has drifted from this fork's monolithic
+`graphics_system.cpp`, and how much of the producer depends on Metal-side
+state.
+
 ## 5. Build order
 
 **Status (2026-11-29).** Stage 1 of the shadow slice is in
