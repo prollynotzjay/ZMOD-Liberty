@@ -5,8 +5,12 @@ name: Android APK
 # Download the result from the run's "Artifacts" section.
 #
 # Starts by itself on a push to the mali-dimensity-8400 branch (except pushes that
-# only change documentation), or by hand from the Actions tab. The native build is very large: the first run takes hours,
-# and later runs are faster because the build folder is cached.
+# only change documentation), or by hand from the Actions tab. The native build is very large.
+#
+# Caching: ccache keeps the compiled objects by content (out/ccache). The build
+# folder itself is not cached: a checkout gives every source a new timestamp,
+# so Ninja would recompile everything from a restored folder anyway (the
+# earlier out/build cache saved almost nothing and helped no run).
 
 on:
   push:
@@ -62,6 +66,13 @@ jobs:
       LIBERTY_PGO: ${{ inputs.pgo || 'use' }}
       NDK_VER: 29.0.14206865
       STRIP: '1'
+      CCACHE_DIR: ${{ github.workspace }}/out/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_MAXSIZE: 6G
+      CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime,time_macros
+      CCACHE_VERSION: 4.10.2
 
     steps:
       - name: Checkout
@@ -93,17 +104,27 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" --install "ndk;$NDK_VER" "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Restore build cache
+      - name: Install ccache
+        run: |
+          curl -fsSL -o ccache.zip "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/ccache-$CCACHE_VERSION-windows-x86_64.zip"
+          python -m zipfile -e ccache.zip ccache-dist
+          exe="$(find ccache-dist -name ccache.exe | head -1)"
+          [ -n "$exe" ] || { echo "!! ccache.exe not found in the download"; exit 1; }
+          dir="$(cd "$(dirname "$exe")" && pwd)"
+          echo "$(cygpath -w "$dir")" >> "$GITHUB_PATH"
+          "$dir/ccache.exe" --version | head -1
+
+      - name: Restore compiler cache
         id: cache
         uses: actions/cache/restore@v4
         with:
           path: |
-            out/build
+            out/ccache
             out/host-tools
-          key: android-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-${{ github.sha }}
+          key: android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-${{ github.sha }}
           restore-keys: |
-            android-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-
-            android-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-
+            android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-
+            android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-
 
       - name: Fetch pinned dependencies and apply patches
         run: python tools/setup_repo.py
@@ -123,14 +144,20 @@ jobs:
           export JAVA_HOME="$(cygpath -u "$JAVA_HOME")"
           bash os/android/scripts/build_native.sh
 
-      - name: Save build cache
+      - name: Compiler cache statistics
+        if: always()
+        run: |
+          ccache --show-stats || true
+          du -sh out/ccache out/host-tools 2>/dev/null || true
+
+      - name: Save compiler cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
-            out/build
+            out/ccache
             out/host-tools
-          key: android-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-${{ github.sha }}
+          key: android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-${{ github.sha }}
 
       - name: Package the APK
         run: |
