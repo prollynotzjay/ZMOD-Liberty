@@ -57,6 +57,18 @@
 //      caster's decoded fixed state, targets and shader usage when only
 //      vertex input and constants changed in between (graphics_system.cpp,
 //      ValidateAndCopyCommand; its timings: gta4-native-shadow-capture:).
+//   5  batched: as 4, but a drawable's one-stream geometries go to the capture
+//      as one DrawShadowBatchCommand (up to 64 draws), built from sub_828BFC00's
+//      arguments: the D3D declaration (*declaration), stream 0 (vertex buffer
+//      +28, stride +12), the index buffer (+12), the D3D primitive type (table
+//      0x82B0B4F4) and the index count (0 or more than the index buffer's +4
+//      means all of it). The capture expands it into the same state commands
+//      and marked draws under one lock, skipping the translated draw, the D3D
+//      hooks and a submission per command. After each batch the device gets
+//      the last draw's vertex input through the real hooks, as sub_828BFC00
+//      leaves it (declaration only when RAGE's cache at 0x831C22A8 differs,
+//      the stream object at 0x831C2414). Geometries it cannot batch, a cached
+//      list being recorded or the temporal hook use mode 4's path.
 // Modes 1-3 log a summary every 10 s (gta4-native-draw-path:), with the time
 // per geometry and the share of it spent in the capture.
 
@@ -69,6 +81,7 @@
 
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
+#include <rex/graphics/gta4_native/title_commands.h>
 #include <rex/logging.h>
 
 #include "gta4_init.h"
@@ -77,8 +90,9 @@ REXCVAR_DEFINE_UINT32(gta4_native_draw_path, 0, "GTA IV/Graphics/Native Renderer
                       "Native draw path for the shadow casters (RAGE's override drawable "
                       "draw): 0 = the game's code, 1 = native loop, 2 = verify (the game "
                       "draws, the native loop and geometry decode are compared with it), "
-                      "3 = native loop and geometry draw, 4 = as 3 with the compact capture")
-    .range(0, 4);
+                      "3 = native loop and geometry draw, 4 = as 3 with the compact capture, "
+                      "5 = as 4 with each drawable's draws sent as one batch")
+    .range(0, 5);
 
 namespace gta4::native_draw_path {
 namespace {
@@ -110,6 +124,14 @@ constexpr uint32_t kGeometryPrimitive = 54;  // u16
 constexpr uint32_t kGeometryStreamDeclaration = 64;
 constexpr uint32_t kGeometrySecondStream = 68;
 constexpr uint32_t kGeometryDoubleBuffered = 72;
+// sub_828BFC00's reads of the buffer objects and its globals.
+constexpr uint32_t kVertexBufferStride = 12;   // lwz r7,12(r30)
+constexpr uint32_t kVertexBufferHandle = 28;   // lwz r5,28(r30)
+constexpr uint32_t kIndexBufferCount = 4;      // lwz r10,4(r27)
+constexpr uint32_t kIndexBufferHandle = 12;    // lwz r4,12(r27)
+constexpr uint32_t kPrimitiveTable = 0x82B0B4F4;      // lis r11,-32079; addi r11,r11,-19212
+constexpr uint32_t kDeclarationCache = 0x831C22A8;    // -364(0x831C2414)
+constexpr uint32_t kStreamObjectGlobal = 0x831C2414;  // stw r30,0(r29)
 
 // One geometry draw: the model and the geometry index (sub_828C42F0's r3, r4).
 using Geometry = std::pair<uint32_t, uint32_t>;
@@ -171,7 +193,7 @@ bool DecodeGeometry(uint8_t* base, uint32_t model, uint32_t g, IndexedDraw& out)
 // Per thread, per sub_828CC1A0 call; folded into g_stats by Flush().
 struct CallCounters {
   uint64_t geometries = 0, geometry_ticks = 0, capture_ticks = 0;
-  uint64_t direct_draws = 0, fallback_draws = 0;  // mode 3
+  uint64_t direct_draws = 0, fallback_draws = 0, batches = 0;  // modes 3-5
   uint64_t decoded = 0, undecoded = 0, decode_mismatches = 0;  // mode 2
   uint64_t casters_vertex_only = 0;
   uint64_t dirty_or[kDirtyWordCount] = {};
@@ -241,6 +263,7 @@ void Flush(uint32_t mode, bool mismatch, const std::vector<Geometry>* native, ui
   sum.capture_ticks += call.capture_ticks;
   sum.direct_draws += call.direct_draws;
   sum.fallback_draws += call.fallback_draws;
+  sum.batches += call.batches;
   sum.decoded += call.decoded;
   sum.undecoded += call.undecoded;
   sum.decode_mismatches += call.decode_mismatches;
@@ -269,16 +292,97 @@ void Flush(uint32_t mode, bool mismatch, const std::vector<Geometry>* native, ui
       "gta4-native-draw-path: mode={} calls/s={:.1f} geometries/s={:.1f} "
       "us/geometry={:.2f} capture-us/geometry={:.2f} ms/s={:.1f} capture-ms/s={:.1f} "
       "mismatched-calls={} decoded={} undecoded={} decode-mismatches={} direct={} fallback={} "
+      "batches={} "
       "vertex-only-casters={:.1f}% dirty-or={:016X},{:016X},{:016X},{:016X},{:016X}",
       mode, g_stats.calls / seconds, geometries / seconds, geometry_us, capture_us,
       double(sum.geometry_ticks) * us_per_tick / 1000.0 / seconds,
       double(sum.capture_ticks) * us_per_tick / 1000.0 / seconds, g_stats.mismatched_calls,
       sum.decoded, sum.undecoded, sum.decode_mismatches, sum.direct_draws, sum.fallback_draws,
+      sum.batches,
       geometries ? 100.0 * double(sum.casters_vertex_only) / geometries : 0.0, sum.dirty_or[0],
       sum.dirty_or[1], sum.dirty_or[2], sum.dirty_or[3], sum.dirty_or[4]);
   g_stats.window_begin = now;
   g_stats.calls = g_stats.mismatched_calls = 0;
   g_stats.sum = {};
+}
+
+// Mode 5: the device's vertex input as sub_828BFC00 leaves it after the last
+// batched draw, through the real D3D hooks (their commands match what the
+// capture already applied, so they change nothing there).
+struct LastInput {
+  uint32_t declaration = 0, vertex_buffer = 0, index_buffer = 0;
+};
+void SyncDevice(PPCContext& ctx, uint8_t* base, uint32_t device, const LastInput& last) {
+  if (last.declaration && last.declaration != REX_LOAD_U32(kDeclarationCache)) {
+    REX_STORE_U32(kDeclarationCache, last.declaration);
+    ctx.r3.u64 = device;
+    ctx.r4.u64 = REX_LOAD_U32(last.declaration);
+    sub_82A42930(ctx, base);
+  }
+  ctx.r3.u64 = device;
+  ctx.r4.u64 = REX_LOAD_U32(last.index_buffer + kIndexBufferHandle);
+  sub_82A3B7B0(ctx, base);
+  REX_STORE_U32(kStreamObjectGlobal, last.vertex_buffer);
+  ctx.r3.u64 = device;
+  ctx.r4.u64 = 0;
+  ctx.r5.u64 = REX_LOAD_U32(last.vertex_buffer + kVertexBufferHandle);
+  ctx.r6.u64 = 0;
+  ctx.r7.u64 = REX_LOAD_U32(last.vertex_buffer + kVertexBufferStride);
+  ctx.r8.u64 = 1;
+  sub_82A3B690(ctx, base);
+}
+
+// Mode 5's walk: one-stream grmGeometryQB geometries batched, others drawn
+// through sub_828C42F0 after the pending batch.
+void BatchedWalk(PPCContext& ctx, uint8_t* base, uint32_t drawable, uint32_t lod,
+                 int32_t bucket, uint32_t mask) {
+  using rex::graphics::gta4_native::kShadowBatchCapacity;
+  using rex::graphics::gta4_native::ShadowBatchEntry;
+  const uint32_t device = REX_LOAD_U32(kDeviceGlobal);
+  ShadowBatchEntry entries[kShadowBatchCapacity];
+  uint32_t count = 0;
+  LastInput last;
+  const auto flush = [&]() {
+    if (!count) return;
+    const uint64_t begin = rex::chrono::Clock::QueryHostTickCount();
+    SubmitShadowBatch(base, device, entries, count, kDrawGeometryReturn);
+    SyncDevice(ctx, base, device, last);
+    const uint64_t elapsed = rex::chrono::Clock::QueryHostTickCount() - begin;
+    g_call.capture_ticks += elapsed;
+    g_call.geometry_ticks += elapsed;
+    ++g_call.batches;
+    count = 0;
+  };
+  Walk(base, drawable, lod, bucket, mask, [&](uint32_t model, uint32_t g) {
+    IndexedDraw draw;
+    if (device && DecodeGeometry(base, model, g, draw) && !draw.second_stream &&
+        draw.declaration && draw.vertex_buffer && draw.index_buffer) {
+      const uint64_t begin = rex::chrono::Clock::QueryHostTickCount();
+      ShadowBatchEntry& entry = entries[count++];
+      entry.declaration = REX_LOAD_U32(draw.declaration);
+      entry.vertex_buffer = REX_LOAD_U32(draw.vertex_buffer + kVertexBufferHandle);
+      entry.stride = REX_LOAD_U32(draw.vertex_buffer + kVertexBufferStride);
+      entry.index_buffer = REX_LOAD_U32(draw.index_buffer + kIndexBufferHandle);
+      const int32_t available = int32_t(REX_LOAD_U32(draw.index_buffer + kIndexBufferCount));
+      int32_t indices = int32_t(draw.count);
+      if (indices == 0 || indices > available) indices = available;
+      entry.index_count = uint32_t(indices);
+      entry.primitive_type = REX_LOAD_U32(kPrimitiveTable + draw.primitive * 4);
+      last = {draw.declaration, draw.vertex_buffer, draw.index_buffer};
+      ++g_call.geometries;
+      ++g_call.direct_draws;
+      g_call.geometry_ticks += rex::chrono::Clock::QueryHostTickCount() - begin;
+      if (count == kShadowBatchCapacity) flush();
+      return;
+    }
+    flush();
+    ++g_call.fallback_draws;
+    ctx.r3.u64 = model;
+    ctx.r4.u64 = g;
+    ctx.lr = kDrawGeometryReturn;
+    sub_828C42F0(ctx, base);  // its hook measures the geometry
+  });
+  flush();
 }
 
 }  // namespace
@@ -298,7 +402,7 @@ void OverrideDraw(PPCContext& ctx, uint8_t* base) {
       g_in_override = false;
       g_mark_casters = false;
     }
-  } override_scope(mode == 4);
+  } override_scope(mode >= 4);
   const uint32_t drawable = ctx.r3.u32;
   const uint32_t matrix = ctx.r4.u32;
   const uint32_t lod = ctx.r5.u32;
@@ -324,6 +428,11 @@ void OverrideDraw(PPCContext& ctx, uint8_t* base) {
   ctx.r4.u64 = matrix;
   ctx.lr = kSetMatrixReturn;
   sub_828BD250(ctx, base);
+  if (mode == 5 && ShadowBatchAllowed()) {
+    BatchedWalk(ctx, base, drawable, lod, bucket, mask);
+    Flush(mode, false, nullptr, drawable, lod, bucket, mask);
+    return;
+  }
   Walk(base, drawable, lod, bucket, mask, [&ctx, base, mode](uint32_t model, uint32_t g) {
     IndexedDraw draw;
     if (mode >= 3 && DecodeGeometry(base, model, g, draw) && !draw.second_stream) {

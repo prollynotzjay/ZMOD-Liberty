@@ -305,6 +305,12 @@ REXCVAR_DEFINE_BOOL(gta4_native_upload_memo_first, true, "GTA IV/Graphics/Native
                     "before the frame's upload map and the persistent map");
 // Shadow casters and most opaque draws keep the same fixed-function state for
 // long runs; comparing it with the previous draw's is cheaper than hashing it.
+// Every draw captured every vertex stream slot holding a buffer, including
+// stale ones left by earlier draws; the recorder binds only the streams the
+// declaration's elements read (GetRequiredVertexStreams).
+REXCVAR_DEFINE_BOOL(gta4_native_capture_declared_streams, false, "GTA IV/Graphics/Native Renderer",
+                    "Capture only the vertex streams the current declaration reads (a buffer "
+                    "capture per stream less for stale slots)");
 REXCVAR_DEFINE_BOOL(gta4_native_fixed_state_memo, false, "GTA IV/Graphics/Native Renderer",
                     "Reuse the previous draw's fixed-function state hash when the decoded "
                     "state is equal (same result, less hashing per draw)");
@@ -2199,6 +2205,8 @@ const char* CommandTypeName(CommandType type) {
       return "temporal-update";
     case CommandType::kQueryTemporalUpscaler:
       return "query-temporal-upscaler";
+    case CommandType::kDrawShadowBatch:
+      return "draw-shadow-batch";
   }
   return "unknown";
 }
@@ -3467,6 +3475,8 @@ size_t CommandSize(CommandType type) {
       return sizeof(TemporalCommand);
     case CommandType::kQueryTemporalUpscaler:
       return sizeof(QueryTemporalUpscalerCommand);
+    case CommandType::kDrawShadowBatch:
+      return sizeof(DrawShadowBatchCommand);
   }
   return 0;
 }
@@ -3529,6 +3539,8 @@ uint32_t CommandDevice(CommandType type, const void* command) {
       return static_cast<const TemporalCommand*>(command)->device;
     case CommandType::kQueryTemporalUpscaler:
       return 0;
+    case CommandType::kDrawShadowBatch:
+      return static_cast<const DrawShadowBatchCommand*>(command)->device;
   }
   return 0;
 }
@@ -4244,6 +4256,11 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   const uint64_t capture_begin = profile_transport ? profile::CpuTick() : 0;
   std::unique_lock capture_lock(command_capture_mutex_);
   const uint64_t capture_acquired = profile_transport ? profile::CpuTick() : 0;
+  // One title command through capture and queue. A mode 5 batch (below) runs
+  // it for each command it expands into, all under this one lock.
+  const auto process = [&](const void* item, size_t item_size) -> bool {
+  const void* title_command = item;
+  size_t title_command_size = item_size;
   // Native draw path mode 4: the shadow template stays valid only while shadow
   // casters and their vertex input follow it; anything else may change state
   // the reused fields depend on (shaders, targets, textures, other draws that
@@ -4413,6 +4430,70 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     SignalGuestFrameComplete(present.device, present.submitted_frame);
   }
   return true;
+  };
+
+  CommandHeader dispatch_header{};
+  if (title_command_size >= sizeof(dispatch_header)) {
+    std::memcpy(&dispatch_header, title_command, sizeof(dispatch_header));
+  }
+  if (dispatch_header.type != CommandType::kDrawShadowBatch) {
+    return process(title_command, title_command_size);
+  }
+  // Mode 5: expand the batch into the commands the D3D hooks submit for each
+  // draw (the declaration when it changes, stream 0, the index buffer, the
+  // marked draw with the hooks' own vertex input dirty bits).
+  if (title_command_size != sizeof(DrawShadowBatchCommand)) return false;
+  const auto& batch = *static_cast<const DrawShadowBatchCommand*>(title_command);
+  const uint32_t count = std::min(batch.entry_count, kShadowBatchCapacity);
+  bool accepted = true;
+  uint32_t previous_stride = UINT32_MAX;
+  for (uint32_t index = 0; index < count; ++index) {
+    const ShadowBatchEntry& entry = batch.entries[index];
+    const auto state = producer_device_shader_states_.find(batch.device);
+    const bool new_declaration = state == producer_device_shader_states_.end() ||
+                                 state->second.vertex_declaration != entry.declaration;
+    if (new_declaration) {
+      SetVertexDeclarationCommand declaration{};
+      declaration.device = batch.device;
+      declaration.declaration = entry.declaration;
+      accepted &= process(&declaration, sizeof(declaration));
+    }
+    SetVertexStreamCommand stream{};
+    stream.device = batch.device;
+    stream.stream = 0;
+    stream.buffer = entry.vertex_buffer;
+    stream.offset = 0;
+    stream.stride = entry.stride;
+    stream.stride_words = (entry.stride >> 2) & 0xFF;
+    accepted &= process(&stream, sizeof(stream));
+    SetIndexBufferCommand indices{};
+    indices.device = batch.device;
+    indices.buffer = entry.index_buffer;
+    accepted &= process(&indices, sizeof(indices));
+    DrawIndexedPrimitiveCommand draw{};
+    draw.device = batch.device;
+    ApplyDrawLightingContext(draw, batch.lighting);
+    draw.primitive_type = entry.primitive_type;
+    draw.base_vertex = 0;
+    draw.start_index = 0;
+    draw.index_count = entry.index_count;
+    draw.primitive_restart_enabled = batch.primitive_restart_enabled;
+    draw.primitive_restart_index = batch.primitive_restart_index;
+    draw.caller = batch.caller;
+    draw.origin_flags = batch.origin_flags;
+    draw.command_list = 0;
+    draw.draw_id = batch.draw_id + index;
+    if (index == 0) draw.dirty_state = batch.dirty_state;
+    // The stream hook ORs 1 into word 3, and 0x80000 into word 2 when the
+    // stride changes; the declaration hook sets word 2's 0x80000.
+    draw.dirty_state.words[3] |= 0x1;
+    if (new_declaration || entry.stride != previous_stride) draw.dirty_state.words[2] |= 0x00080000;
+    previous_stride = entry.stride;
+    producer_explicit_input_ = {true, entry.vertex_buffer, entry.index_buffer};
+    accepted &= process(&draw, sizeof(draw));
+    producer_explicit_input_ = {};
+  }
+  return accepted;
 }
 
 bool Gta4NativeGraphicsSystem::ExecuteTitleCommand(uint32_t title_id, uint32_t abi_version,
@@ -4836,6 +4917,11 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
         return reject(header.type, "invalid-vdecl-element");
       }
     }
+    uint32_t declared_streams = 0;
+    for (uint32_t index = 0; index < declaration.element_count; ++index) {
+      declared_streams |= 1u << declaration.elements[index].stream;
+    }
+    producer_declaration_streams_[declaration.declaration] = declared_streams;
   }
 
   if (header.type == CommandType::kSetTexture) {
@@ -5112,6 +5198,10 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
     } else {
       state.vertex_shader = shader.shader;
     }
+  } else if (header.type == CommandType::kSetVertexDeclaration) {
+    const auto& declaration = *static_cast<const SetVertexDeclarationCommand*>(command);
+    producer_device_shader_states_[declaration.device].vertex_declaration =
+        declaration.declaration;
   } else if (header.type == CommandType::kReleaseResource) {
     const auto& release = *static_cast<const ReleaseResourceCommand*>(command);
     producer_shader_metadata_.erase(release.resource);
@@ -5465,7 +5555,28 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
     }
     const std::span<const uint8_t> device_state(device_memory, kGuestDeviceSize);
     shadow_buffers_begin = shadow_tick();
+    if (producer_explicit_input_.active && header.type == CommandType::kDrawIndexedPrimitive) {
+      // Mode 5: a batched shadow draw names its stream 0 and index buffer; the
+      // device memory still holds the vertex input of the drawable's last draw.
+      if (producer_explicit_input_.vertex_buffer) {
+        native_command.vertex_buffers[0] =
+            CaptureBufferResource(producer_explicit_input_.vertex_buffer);
+      }
+      if (producer_explicit_input_.index_buffer) {
+        native_command.index_buffer = CaptureBufferResource(producer_explicit_input_.index_buffer);
+      }
+      CaptureBulbSource(native_command, device_state);
+    } else {
+    uint32_t stream_mask = UINT32_MAX;
+    if (REXCVAR_GET(gta4_native_capture_declared_streams)) {
+      const auto state = producer_device_shader_states_.find(device);
+      if (state != producer_device_shader_states_.end() && state->second.vertex_declaration) {
+        const auto streams = producer_declaration_streams_.find(state->second.vertex_declaration);
+        if (streams != producer_declaration_streams_.end()) stream_mask = streams->second;
+      }
+    }
     for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
+      if (!(stream_mask & (1u << stream))) continue;
       const uint32_t handle =
           LoadGuestWord(device_state, kStreamBufferBase + stream * sizeof(uint32_t));
       if (handle) {
@@ -5478,6 +5589,7 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
         native_command.index_buffer = CaptureBufferResource(handle);
       }
       CaptureBulbSource(native_command, device_state);
+    }
     }
     shadow_buffers_end = shadow_tick();
   }
@@ -8427,6 +8539,12 @@ bool Gta4NativeGraphicsSystem::CoalesceStateCommand(const void* command, size_t 
     case CommandType::kSetVertexStream:
       if (static_cast<const SetVertexStreamCommand*>(command)->stream >= kVertexStreamCount) return false;
       break;
+    case CommandType::kSetVertexDeclaration: {
+      const auto& declaration = *static_cast<const SetVertexDeclarationCommand*>(command);
+      producer_device_shader_states_[declaration.device].vertex_declaration =
+          declaration.declaration;
+      break;
+    }
     case CommandType::kSetPixelShader:
     case CommandType::kSetVertexShader: {
       const auto& shader = *static_cast<const SetShaderCommand*>(command);

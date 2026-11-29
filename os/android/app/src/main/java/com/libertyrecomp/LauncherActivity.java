@@ -771,11 +771,18 @@ public class LauncherActivity extends Activity {
                     "Test: draws the shadow casters in native code. Verify keeps the game's "
                             + "drawing and logs any difference; Native geometry also decodes each "
                             + "draw natively; Compact capture also reuses the previous shadow "
-                            + "draw's state (use Play (Debug Log) for the timings)",
+                            + "draw's state; Batched also sends each object's shadow draws as one "
+                            + "command (use Play (Debug Log) for the timings)",
                     new String[] {"gta4_native_draw_path"},
                     new String[] {"Default", "Off", "Native", "Verify", "Native geometry",
-                            "Compact capture"},
-                    new String[] {"0", "1", "2", "3", "4"}),
+                            "Compact capture", "Batched"},
+                    new String[] {"0", "1", "2", "3", "4", "5"}),
+            new GraphicsSetting("Capture declared streams",
+                    "Test: each draw captures only the vertex buffers its vertex layout reads, "
+                            + "not leftovers from earlier draws. Same picture, less CPU time",
+                    new String[] {"gta4_native_capture_declared_streams"},
+                    new String[] {"Default", "Off", "On"},
+                    new String[] {"false", "true"}),
             new GraphicsSetting("Reuse pipeline state",
                     "Test: skips re-hashing the draw state when it is the same as the previous "
                             + "draw's. Same picture, a little less CPU time",
@@ -932,6 +939,7 @@ public class LauncherActivity extends Activity {
             case "Faster area loads":
             case "Frame threads on big cores":
             case "Native draw path":
+            case "Capture declared streams":
             case "Reuse pipeline state":
                 return 1;
             default:

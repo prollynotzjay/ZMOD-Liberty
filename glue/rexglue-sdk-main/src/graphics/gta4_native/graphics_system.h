@@ -211,6 +211,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   struct ProducerDeviceShaderState {
     uint32_t pixel_shader = 0;
     uint32_t vertex_shader = 0;
+    uint32_t vertex_declaration = 0;  // as the worker's pipeline state sees it
   };
 
   struct NativeVertexDeclaration {
@@ -2059,6 +2060,17 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     uint64_t total = 0, constants = 0, fixed_and_targets = 0, buffers = 0, textures = 0;
   };
   ProducerShadowStats producer_shadow_stats_;  // command_capture_mutex_
+  // Streams each registered vertex declaration reads (a bit per stream), for
+  // gta4_native_capture_declared_streams.
+  std::unordered_map<uint32_t, uint32_t> producer_declaration_streams_;  // command_capture_mutex_
+  // Mode 5: the vertex input of the batched draw being captured, which the
+  // device memory does not hold (it keeps the drawable's last draw's).
+  struct ProducerExplicitInput {
+    bool active = false;
+    uint32_t vertex_buffer = 0;
+    uint32_t index_buffer = 0;
+  };
+  ProducerExplicitInput producer_explicit_input_;  // command_capture_mutex_
   struct CapacityPointerHash {
     size_t operator()(uintptr_t value) const noexcept { return size_t(NativeMixHash(value)); }
   };

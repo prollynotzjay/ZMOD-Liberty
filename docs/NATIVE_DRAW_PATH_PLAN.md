@@ -238,6 +238,25 @@ Until then, every check runs on the phone.
   the reuse rate and the capture's parts per draw (constants, fixed state and
   targets, buffers, shaders and textures), which decides the next cut.
 
+- **Step 2 measured (run 21, mode 4 vs run 22, mode 3):** the template was
+  reused for 95-98% of casters but saved no measurable time. Per shadow
+  draw, the capture function costs 1.7-2.9 us (buffers 0.85-1.6, constants
+  0.4-0.7, fixed state and targets ~0.3, shaders and textures ~0.1); the
+  rest of SubmitNativeCommand (lock, envelope, command pool, protection,
+  staging) another 1.5-2.5 us; outside the capture, the three vertex input
+  hooks with their own commands and the translated sub_828BFC00 1.2-1.8 us.
+- **Step 3 (mode 5, batched):** a drawable's one-stream geometries go to the
+  capture as one `DrawShadowBatchCommand` (up to 64 draws, built from
+  sub_828BFC00's arguments). The capture expands it under one lock into the
+  same declaration, stream, index buffer and marked draw commands the D3D
+  hooks submit, with each draw's stream 0 and index buffer given explicitly
+  (the device memory keeps the last draw's). After each batch the device
+  gets the last draw's vertex input through the real hooks. Cached list
+  recording and the temporal hook keep the unbatched path. Also
+  `gta4_native_capture_declared_streams`: every draw (not only shadows)
+  captures only the streams its declaration reads, instead of every stream
+  slot holding a buffer.
+
 ## Upstream's native scene path (checked 2026-11-29)
 
 OZORDI/LibertyRecomp (this fork's source) landed the same idea upstream:

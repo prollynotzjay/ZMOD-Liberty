@@ -49,6 +49,8 @@ enum class CommandType : uint32_t {
   kRegisterVirtualResource,
   kTemporalUpdate,
   kQueryTemporalUpscaler,
+  // Native draw path mode 5: one shadow drawable's indexed draws in one command.
+  kDrawShadowBatch,
 };
 
 enum class ReflectionFamily : uint32_t {
@@ -348,6 +350,34 @@ struct DrawIndexedPrimitiveCommand {
   uint64_t draw_id{};
   NativeDirtyState dirty_state{};
   LightingContext lighting{};
+};
+
+// Native draw path mode 5 (gta4_native_draw_path=5): the indexed draws of one
+// shadow caster drawable (rage::rmcDrawable vf 11), each with its own vertex
+// input. The capture expands it, under one lock, into the same commands the
+// D3D hooks submit for each draw: the declaration when it changes, stream 0,
+// the index buffer and the draw (graphics_system.cpp, SubmitTitleCommand).
+inline constexpr uint32_t kShadowBatchCapacity = 64;
+struct ShadowBatchEntry {
+  uint32_t declaration{};     // D3D vertex declaration
+  uint32_t vertex_buffer{};   // D3D vertex buffer, stream 0 at offset 0
+  uint32_t stride{};
+  uint32_t index_buffer{};    // D3D index buffer
+  uint32_t primitive_type{};  // D3D primitive type
+  uint32_t index_count{};
+};
+struct DrawShadowBatchCommand {
+  CommandHeader header{sizeof(DrawShadowBatchCommand), CommandType::kDrawShadowBatch};
+  uint32_t device{};
+  uint32_t entry_count{};
+  uint32_t primitive_restart_enabled{};
+  uint32_t primitive_restart_index{};
+  uint32_t caller{};
+  uint32_t origin_flags{};
+  uint64_t draw_id{};
+  NativeDirtyState dirty_state{};
+  LightingContext lighting{};
+  ShadowBatchEntry entries[kShadowBatchCapacity]{};
 };
 
 template <typename DrawCommand>

@@ -7668,3 +7668,47 @@ extern "C" void sub_82A467D8(PPCContext& ctx, uint8_t* base) {
 #include "gta4_help_trace_hooks.inc"
 #include "gta4_fade_trace_hooks.inc"
 #include "gta4_phone_trace_hooks.inc"
+
+// Native draw path mode 5 (gta4_native_draw_path.cpp): a shadow drawable's
+// indexed draws as one DrawShadowBatchCommand. The capture expands it into
+// the commands the D3D hooks submit per draw; this builds the batch the way
+// DrawIndexedPrimitive (sub_82A3E348) builds each draw.
+namespace gta4::native_draw_path {
+
+bool ShadowBatchAllowed() {
+  // A cached list being recorded must see every command (CaptureNativeCommand
+  // keeps draws, not batches), and the temporal hook submits one command per
+  // draw: both keep the unbatched path.
+  return IsNativeMode() && !g_active_native_capture.active &&
+         !temporal_host::enabled.load(std::memory_order_acquire);
+}
+
+bool SubmitShadowBatch(uint8_t* base, uint32_t device,
+                       const rex::graphics::gta4_native::ShadowBatchEntry* entries, uint32_t count,
+                       uint32_t caller) {
+  using namespace rex::graphics::gta4_native;
+  if (!device || !count || count > kShadowBatchCapacity) return false;
+  static std::atomic<uint64_t> batch_draw_ids{uint64_t{1} << 62};
+  DrawShadowBatchCommand command{};
+  command.device = device;
+  command.entry_count = count;
+  command.primitive_restart_enabled = (LoadU32(base, device + 10568) & uint32_t(1u << 21)) != 0;
+  command.primitive_restart_index = LoadU32(base, device + 10444) & 0x00FFFFFF;
+  command.caller = caller;
+  command.origin_flags = kDrawCommandOriginShadowCaster;
+  command.draw_id = batch_draw_ids.fetch_add(count, std::memory_order_relaxed);
+  command.lighting = GetNativeLightingContext();
+  command.dirty_state = ConsumeNativeDrawDirtyState(base, device);
+  // Each declaration change is registered, as the declaration hook does.
+  uint32_t declaration = LoadU32(base, device + kVertexDeclarationOffset);
+  for (uint32_t index = 0; index < count; ++index) {
+    command.entries[index] = entries[index];
+    if (entries[index].declaration != declaration) {
+      declaration = entries[index].declaration;
+      SubmitNativeVertexDeclaration(base, device, declaration);
+    }
+  }
+  return SubmitNativeCommand(command);
+}
+
+}  // namespace gta4::native_draw_path
