@@ -753,6 +753,18 @@ public class LauncherActivity extends Activity {
                     new String[] {"kernel_critical_section_spins"},
                     new String[] {"Default", "Short", "Medium", "Long"},
                     new String[] {"256", "1024", "4096"}),
+            new GraphicsSetting("Native draw path",
+                    "Test: draws the shadow casters' loop in native code. Verify keeps the "
+                            + "game's drawing and logs any difference (use Play (Debug Log))",
+                    new String[] {"gta4_native_draw_path"},
+                    new String[] {"Default", "Off", "Native", "Verify"},
+                    new String[] {"0", "1", "2"}),
+            new GraphicsSetting("Reuse pipeline state",
+                    "Test: skips re-hashing the draw state when it is the same as the previous "
+                            + "draw's. Same picture, a little less CPU time",
+                    new String[] {"gta4_native_fixed_state_memo"},
+                    new String[] {"Default", "Off", "On"},
+                    new String[] {"false", "true"}),
             new GraphicsSetting("Heat guard",
                     "Lowers the draw distance a little before the phone overheats and restores "
                             + "it once it cools, for steadier clocks instead of throttling",
@@ -900,6 +912,8 @@ public class LauncherActivity extends Activity {
             case "Heat guard":
             case "Thread waiting":
             case "Lock waiting":
+            case "Native draw path":
+            case "Reuse pipeline state":
                 return 1;
             default:
                 return 0;
