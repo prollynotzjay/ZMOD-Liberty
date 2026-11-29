@@ -197,6 +197,15 @@ struct DrawKeyHash {
   }
 };
 std::unordered_map<DrawKey, uint64_t, DrawKeyHash> model_draws;  // path 0/1, 2 = override set
+// Phase 26 (~7 ms a frame, no draws) runs CInsertEndFenceDC (vf1 0x821BCE00,
+// the frame's end fence: 0x828BFEA8 -> 0x82A49AB8) and a generic callback
+// (T_CB_Generic_NoArgs, vf1 0x821FC590 calls the function at dc + 8). Both are
+// timed, the callbacks per phase and target, to tell a wait from work.
+struct TimedCalls {
+  uint64_t calls = 0, ticks = 0;
+};
+TimedCalls end_fence;
+std::unordered_map<uint64_t, TimedCalls> callbacks;  // phase << 32 | target
 uint64_t window_begin = 0;
 
 Pending Walk(uint8_t* base, uint32_t arena, uint32_t offset, uint32_t end_token, uint32_t ordinal,
@@ -280,6 +289,22 @@ void Record(uint8_t* base, const Pending& pending, uint64_t draws, uint64_t tick
                 key.override_shader, key.caller, count / seconds);
   }
   model_draws.clear();
+  const double ms_per_tick = 1000.0 / double(frequency);
+  REXLOG_INFO("gta4-dl-census: end-fence calls/s={:.1f} ms/s={:.1f}", end_fence.calls / seconds,
+              double(end_fence.ticks) * ms_per_tick / seconds);
+  std::vector<std::pair<uint64_t, uint64_t>> slowest;  // ticks, phase << 32 | target
+  for (const auto& [key, timed] : callbacks) slowest.emplace_back(timed.ticks, key);
+  std::sort(slowest.rbegin(), slowest.rend());
+  if (slowest.size() > 12) slowest.resize(12);
+  for (const auto& [ticks, key] : slowest) {
+    const TimedCalls& timed = callbacks[key];
+    const uint32_t phase = uint32_t(key >> 32);
+    REXLOG_INFO("gta4-dl-census: callback phase={} target={:08X} calls/s={:.1f} ms/s={:.1f}",
+                phase == UINT32_MAX ? -1 : int(phase), uint32_t(key), timed.calls / seconds,
+                double(ticks) * ms_per_tick / seconds);
+  }
+  end_fence = {};
+  callbacks.clear();
   phases = {};
   classes.clear();
 }
@@ -386,6 +411,36 @@ extern "C" void sub_828CC1A0(PPCContext& ctx, uint8_t* base) {
     gta4::draw_census::NoteModelDraw(1, REX_LOAD_U32(gta4::draw_census::kOverrideShaderGlobal),
                                      uint32_t(ctx.lr));
   gta4::native_draw_path::OverrideDraw(ctx, base);
+}
+
+// Phase 26's commands, timed for the census (see census::end_fence).
+extern "C" void sub_821BCE00(PPCContext& ctx, uint8_t* base) {
+  if (!gta4::draw_census::Enabled()) {
+    __imp__sub_821BCE00(ctx, base);
+    return;
+  }
+  const uint64_t begin = rex::chrono::Clock::QueryHostTickCount();
+  __imp__sub_821BCE00(ctx, base);
+  const uint64_t elapsed = rex::chrono::Clock::QueryHostTickCount() - begin;
+  std::lock_guard lock(census::mutex);
+  ++census::end_fence.calls;
+  census::end_fence.ticks += elapsed;
+}
+
+extern "C" void sub_821FC590(PPCContext& ctx, uint8_t* base) {
+  if (!gta4::draw_census::Enabled()) {
+    __imp__sub_821FC590(ctx, base);
+    return;
+  }
+  const uint32_t target = REX_LOAD_U32(ctx.r3.u32 + 8);
+  const uint32_t phase = census::current_phase;
+  const uint64_t begin = rex::chrono::Clock::QueryHostTickCount();
+  __imp__sub_821FC590(ctx, base);
+  const uint64_t elapsed = rex::chrono::Clock::QueryHostTickCount() - begin;
+  std::lock_guard lock(census::mutex);
+  census::TimedCalls& timed = census::callbacks[(uint64_t{phase} << 32) | target];
+  ++timed.calls;
+  timed.ticks += elapsed;
 }
 
 // Sets RAGE's override shader (called through a generic callback command).
