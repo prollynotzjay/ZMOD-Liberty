@@ -70,7 +70,8 @@ jobs:
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: 'true'
       CCACHE_COMPRESS: 'true'
-      CCACHE_MAXSIZE: 6G
+      # With the dependency cache, under the repository's 10 GB cache limit.
+      CCACHE_MAXSIZE: 5G
       CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime,time_macros
       CCACHE_VERSION: 4.10.2
 
@@ -126,8 +127,34 @@ jobs:
             android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-
             android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-
 
+      # The pinned dependencies (51 submodules) were downloaded on every run
+      # (~7 min). Their git object stores are cached: with the pinned commits
+      # already in .git/modules, the submodule update only checks them out.
+      # The key is the set of pinned commits; an older store is still used and
+      # only the missing commits are fetched.
+      - name: Dependency cache key
+        id: deps
+        run: |
+          pins="$( { git ls-tree -r HEAD | awk '$2 == "commit"'; cat .gitmodules; } | sha256sum | cut -c1-16)"
+          echo "key=deps-$pins" >> "$GITHUB_OUTPUT"
+
+      - name: Restore dependency cache
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .git/modules
+          key: ${{ steps.deps.outputs.key }}
+          restore-keys: deps-
+
       - name: Fetch pinned dependencies and apply patches
-        run: python tools/setup_repo.py
+        run: python tools/setup_repo.py --jobs 8
+
+      - name: Save dependency cache
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .git/modules
+          key: ${{ steps.deps.outputs.key }}
 
       - name: Build the Vulkan driver proxy
         run: |
