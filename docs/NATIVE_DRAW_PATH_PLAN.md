@@ -246,7 +246,7 @@ sub_828E7000(geometry)  -> buffers: +72 double-buffer flag (index from
                            primitive type u16 +54; +68 a second stream
                            (sub_828BEA58 / sub_828BEAA8 around the draw)
 sub_828BFC00(prim, decl, vb, ib, count)
-  -> SetVertexDeclaration sub_82A42930 (skipped when unchanged, 0x831C2470)
+  -> SetVertexDeclaration sub_82A42930 (skipped when unchanged, 0x831C22A8)
   -> SetIndices sub_82A3B7B0, SetStreamSource(0) sub_82A3B690
   -> DrawIndexedPrimitive sub_82A3E348 (hooked): ConsumeNativeDrawDirtyState,
      SubmitNativeCommand -> SubmitTitleCommand -> ValidateAndCopyCommand
