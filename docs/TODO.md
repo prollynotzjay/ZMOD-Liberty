@@ -136,6 +136,11 @@ within 2 minutes; the prime core never got above 2.7 GHz (rated 3.35).
   and re-pin threads whose mask Android reset (moving the app between cpusets
   resets every thread to all cores; log when it happens). New cvar mode so
   off / old / group can be compared. Check: 1% low against run15's 13-15 FPS.
+  In (2026-11-29): `gta4_frame_thread_group` (launcher: Frame threads on big
+  cores, 4 or 5 threads), logged as `thread-pinning: group of ...` with the
+  thread names and a `resets=` count of masks Android put back. Note the PGO +
+  A715 build alone lifted the 1% lows to 16-19 FPS (runs 18-20), so compare
+  against those runs, not run15.
 - [ ] **uclamp.min experiment** (DS2's `ds2_sched_hints.cpp`, also only an
   experiment there): `sched_setattr` uclamp.min on the same frame threads, so
   the scheduler keeps them on fast cores at a minimum clock between bursts.

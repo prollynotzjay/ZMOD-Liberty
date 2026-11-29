@@ -753,6 +753,13 @@ public class LauncherActivity extends Activity {
                     new String[] {"kernel_critical_section_spins"},
                     new String[] {"Default", "Short", "Medium", "Long"},
                     new String[] {"256", "1024", "4096"}),
+            new GraphicsSetting("Frame threads on big cores",
+                    "Test: the busiest game threads share the fast cores and stay off the slow "
+                            + "ones, re-pinned every second. Aimed at the long frames that make "
+                            + "the 1% lows drop",
+                    new String[] {"gta4_frame_thread_group"},
+                    new String[] {"Default", "Off", "4 threads", "5 threads"},
+                    new String[] {"0", "4", "5"}),
             new GraphicsSetting("Native draw path",
                     "Test: draws the shadow casters in native code. Verify keeps the game's "
                             + "drawing and logs any difference; Native geometry also decodes each "
@@ -915,6 +922,7 @@ public class LauncherActivity extends Activity {
             case "Heat guard":
             case "Thread waiting":
             case "Lock waiting":
+            case "Frame threads on big cores":
             case "Native draw path":
             case "Reuse pipeline state":
                 return 1;
