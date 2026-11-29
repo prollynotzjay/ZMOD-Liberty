@@ -9,7 +9,7 @@
 // remaining cores. Threads are re-ranked continuously, so roles that move
 // between threads (loading, cutscenes) follow.
 //
-// Audio threads (ours at nice -16, AAudio's realtime callback) are never
+// Audio threads (named audio threads, AAudio's realtime callback) are never
 // confined: on the leftover cores they compete with streaming and loading,
 // and the little cores alone cannot decode XMA through a load spike.
 //
@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -85,7 +86,20 @@ ThreadStat ReadThreadStat(pid_t tid) {
       if (field == 41) policy = std::strtol(c + 1, nullptr, 10);
     }
   }
-  return {utime + stime, nice <= -16 ||policy == 1 || policy == 2};
+  // Audio by name, as the CPU boost session does (android_performance_hint.cpp):
+  // the guest's own threads (XThread...) can run at nice -16 too, and a
+  // priority rule took the game render thread for an audio thread, so the
+  // frame-thread group never held it (run 23: only the render worker,
+  // recorder and streaming threads were grouped). Realtime threads (AAudio's
+  // callback) stay audio.
+  const char* name_begin = std::strchr(buffer, '(');
+  const std::string_view name =
+      name_begin && name_begin < p ? std::string_view(name_begin + 1, size_t(p - name_begin - 1))
+                                   : std::string_view();
+  const bool audio_name = name.rfind("Audio Worker", 0) == 0 || name.rfind("XMA Decoder", 0) == 0 ||
+                          name.rfind("SDLAudioPump", 0) == 0 || name.rfind("AudioTrack", 0) == 0;
+  (void)nice;
+  return {utime + stime, audio_name || policy == 1 || policy == 2};
 }
 
 std::vector<int> CoresByMaxFrequency() {

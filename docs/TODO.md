@@ -148,9 +148,12 @@ within 2 minutes; the prime core never got above 2.7 GHz (rated 3.35).
 - [ ] **Game Turbo test** (no code). Xiaomi's thermal daemon picks limits per
   app; run15 had the prime core capped at 2.7 GHz from the start. Same route
   with Game Turbo set to Performance, fresh and after 15 minutes.
-- [ ] **Phase 26** (7.6 ms/frame on the title thread, no draws, 4 DCs). Its
-  DC classes are now in the census; the next Debug Log run tells a wait (the
-  frame limiter, a GPU sync) from work.
+- [x] **Phase 26 is the present, a wait** (run 23, 2026-11-29). Its time is
+  one generic callback, 0x821B3990 (~14 ms a frame in that window), which
+  calls `rage::grcSetup` vf 5 (0x828C5BA0, the present: frame pacing and the
+  frame limit; the end fence itself is 0.1 ms/s). So the game render
+  thread's real work is the census total minus phase 26, ~24 ms, and the
+  rest is waiting for the 30 FPS cadence.
 
 ## Loading
 
