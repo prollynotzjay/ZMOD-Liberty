@@ -220,6 +220,24 @@ Until then, every check runs on the phone.
 - The phone is still needed for speed: the Mali driver and ARM cores behave
   differently from an RTX 4050. Use it at milestones, not for every fix.
 
+## Stage 2 progress (2026-11-29)
+
+- **Step 1 (04198f3), measured on the phone (runs 18-20):** every shadow
+  geometry is a one-stream `rage::grmGeometryQB`, decoded natively with zero
+  mismatches (~2.3 million checked). A shadow geometry costs 5-8 us, of which
+  3.5-5.5 us (~70%) is the capture behind DrawIndexedPrimitive; at
+  10,000-42,000 geometries a second that is 3-6 ms a frame of capture.
+- **Step 2 (mode 4, compact capture):** each caster's DrawIndexedPrimitive is
+  marked (`kDrawCommandOriginShadowCaster`). The capture keeps the last fully
+  captured caster as a template while only shadow casters and their vertex
+  input commands follow it, and a marked caster whose dirty words show only
+  constants and its own vertex input (word 2 `0x80000`, word 3 bit 0) reuses
+  the template's fixed state and hash, render target and depth descriptors
+  and shader usage (only when the template samples no texture). Buffers and
+  constants are still captured per draw. `gta4-native-shadow-capture:` logs
+  the reuse rate and the capture's parts per draw (constants, fixed state and
+  targets, buffers, shaders and textures), which decides the next cut.
+
 ## Upstream's native scene path (checked 2026-11-29)
 
 OZORDI/LibertyRecomp (this fork's source) landed the same idea upstream:

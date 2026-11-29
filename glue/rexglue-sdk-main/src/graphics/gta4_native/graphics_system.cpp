@@ -4244,6 +4244,26 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   const uint64_t capture_begin = profile_transport ? profile::CpuTick() : 0;
   std::unique_lock capture_lock(command_capture_mutex_);
   const uint64_t capture_acquired = profile_transport ? profile::CpuTick() : 0;
+  // Native draw path mode 4: the shadow template stays valid only while shadow
+  // casters and their vertex input follow it; anything else may change state
+  // the reused fields depend on (shaders, targets, textures, other draws that
+  // consume the dirty bits).
+  if (producer_shadow_template_.valid && title_command_size >= sizeof(CommandHeader)) {
+    CommandHeader peek{};
+    std::memcpy(&peek, title_command, sizeof(peek));
+    bool keeps = peek.type == CommandType::kSetVertexStream ||
+                 peek.type == CommandType::kSetIndexBuffer ||
+                 peek.type == CommandType::kSetVertexDeclaration ||
+                 peek.type == CommandType::kRegisterVertexDeclaration ||
+                 peek.type == CommandType::kTemporalUpdate;
+    if (peek.type == CommandType::kDrawIndexedPrimitive &&
+        title_command_size == sizeof(DrawIndexedPrimitiveCommand)) {
+      DrawIndexedPrimitiveCommand draw;
+      std::memcpy(&draw, title_command, sizeof(draw));
+      keeps = (draw.origin_flags & kDrawCommandOriginShadowCaster) != 0;
+    }
+    if (!keeps) producer_shadow_template_.valid = false;
+  }
   if (!phone_envelope && !tv_envelope && !fire_envelope && !profile_transport &&
       REXCVAR_GET(gta4_native_coalesce_state_commands) &&
       CoalesceStateCommand(title_command, title_command_size)) {
@@ -5202,6 +5222,22 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
   const bool draw_command = header.type == CommandType::kDrawPrimitive ||
                             header.type == CommandType::kDrawPrimitiveUp ||
                             header.type == CommandType::kDrawIndexedPrimitive;
+  // Native draw path mode 4: a shadow caster whose fixed state, targets and
+  // shaders cannot have changed since the previous fully captured one reuses
+  // its decoded state (see SubmitTitleCommand for when the template is kept).
+  bool shadow_caster = false;
+  if (header.type == CommandType::kDrawIndexedPrimitive) {
+    DrawIndexedPrimitiveCommand draw;
+    std::memcpy(&draw, command, sizeof(draw));
+    shadow_caster = (draw.origin_flags & kDrawCommandOriginShadowCaster) != 0;
+  }
+  bool shadow_reuse = false;
+  const auto shadow_tick = [shadow_caster]() {
+    return shadow_caster ? rex::chrono::Clock::QueryHostTickCount() : uint64_t{0};
+  };
+  const uint64_t shadow_begin = shadow_tick();
+  uint64_t shadow_constants_end = shadow_begin, shadow_targets_end = shadow_begin;
+  uint64_t shadow_buffers_begin = shadow_begin, shadow_buffers_end = shadow_begin;
   if (draw_command || header.type == CommandType::kClear) {
     const uint32_t device = CommandDevice(header.type, command);
     const NativeDirtyState* dirty_state = CommandDirtyState(header.type, command);
@@ -5347,6 +5383,25 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
         native_command.dirty_components |=
             DirtyStateComponentBit(DirtyStateComponent::kIntegerConstants);
       }
+      shadow_constants_end = shadow_tick();
+      // Mode 4: nothing but vertex input and constants changed since the
+      // template (samplers, fixed state, texture fetches, booleans and integers
+      // are dirty-word 2-4 bits; shaders, targets and textures are commands).
+      // The caster's own vertex input sets two bits, allowed here: the stream
+      // hook (sub_82A3B690) ORs its mask, 1 from sub_828BFC00, into word 3 and
+      // 0x80000 into word 2 when the stride changes; the declaration hook
+      // (sub_82A42930) also sets word 2's 0x80000.
+      constexpr uint64_t kVertexInputWord2 = 0x00080000;
+      constexpr uint64_t kVertexInputWord3 = 0x1;
+      shadow_reuse = shadow_caster && producer_shadow_template_.valid &&
+                     producer_shadow_template_.device == device && !capture_full_snapshot &&
+                     !full_semantic_capture && !(dirty_words[2] & ~kVertexInputWord2) &&
+                     !(dirty_words[3] & ~kVertexInputWord3) && !dirty_words[4];
+      if (shadow_reuse) {
+        native_command.fixed_function_state = producer_shadow_template_.fixed_state;
+        native_command.captured_fixed_function_state_hash =
+            producer_shadow_template_.fixed_state_hash;
+      } else {
       native_command.fixed_function_state = DecodeFixedFunctionState(device_state);
       // Equal state, equal hash: correct by construction (the hash is a pure
       // function of the decoded state), so no dirty bits are trusted here.
@@ -5360,13 +5415,31 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
         producer_last_fixed_state_hash_ = native_command.captured_fixed_function_state_hash;
         producer_last_fixed_state_valid_ = true;
       }
+      }
     }
+    if (shadow_reuse) {
+      native_command.snapshot_render_targets = producer_shadow_template_.render_targets;
+      native_command.snapshot_depth_stencil = producer_shadow_template_.depth_stencil;
+    } else {
     for (uint32_t index = 0; index < kRenderTargetCount; ++index) {
       native_command.snapshot_render_targets[index] = CaptureSurfaceDescriptor(
           LoadGuestWord(device_state, kRenderTargetOffset + index * sizeof(uint32_t)));
     }
     native_command.snapshot_depth_stencil =
         CaptureSurfaceDescriptor(LoadGuestWord(device_state, kDepthStencilOffset));
+    }
+    if (shadow_caster && !shadow_reuse) {
+      // A fully captured shadow caster becomes the template (cleared below if
+      // its shaders sample textures: those are captured per draw).
+      producer_shadow_template_.valid = true;
+      producer_shadow_template_.device = device;
+      producer_shadow_template_.fixed_state = native_command.fixed_function_state;
+      producer_shadow_template_.fixed_state_hash =
+          native_command.captured_fixed_function_state_hash;
+      producer_shadow_template_.render_targets = native_command.snapshot_render_targets;
+      producer_shadow_template_.depth_stencil = native_command.snapshot_depth_stencil;
+    }
+    shadow_targets_end = shadow_tick();
   }
 
   if (header.type == CommandType::kDrawPrimitiveUp) {
@@ -5391,6 +5464,7 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       return reject(header.type, "vertex-state-translation");
     }
     const std::span<const uint8_t> device_state(device_memory, kGuestDeviceSize);
+    shadow_buffers_begin = shadow_tick();
     for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
       const uint32_t handle =
           LoadGuestWord(device_state, kStreamBufferBase + stream * sizeof(uint32_t));
@@ -5405,10 +5479,14 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       }
       CaptureBulbSource(native_command, device_state);
     }
+    shadow_buffers_end = shadow_tick();
   }
 
-  if (header.type == CommandType::kDrawPrimitive || header.type == CommandType::kDrawPrimitiveUp ||
-      header.type == CommandType::kDrawIndexedPrimitive) {
+  // Mode 4 reuse: the template's shaders sample no texture (it is cleared
+  // otherwise) and no shader was set since, so the mask stays 0.
+  if (!shadow_reuse &&
+      (header.type == CommandType::kDrawPrimitive || header.type == CommandType::kDrawPrimitiveUp ||
+       header.type == CommandType::kDrawIndexedPrimitive)) {
     const uint32_t device = CommandDevice(header.type, command);
     const auto producer_state = producer_device_shader_states_.find(device);
     uint32_t vertex_texture_mask = 0;
@@ -5495,6 +5573,32 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
         continue;
       }
       native_command.textures[stage] = CaptureTextureResource(handle, fetch, stage);
+    }
+  }
+  if (shadow_caster) {
+    if (!shadow_reuse && native_command.used_texture_mask) producer_shadow_template_.valid = false;
+    const uint64_t end = shadow_tick();
+    ProducerShadowStats& stats = producer_shadow_stats_;
+    ++stats.draws;
+    if (shadow_reuse) ++stats.reused;
+    stats.total += end - shadow_begin;
+    stats.constants += shadow_constants_end - shadow_begin;
+    stats.fixed_and_targets += shadow_targets_end - shadow_constants_end;
+    stats.buffers += shadow_buffers_end - shadow_buffers_begin;
+    stats.textures += end - shadow_buffers_end;
+    const uint64_t frequency = rex::chrono::Clock::QueryHostTickFrequency();
+    if (!stats.window_begin) stats.window_begin = end;
+    if (frequency && end - stats.window_begin >= frequency * 10 && stats.draws) {
+      const double us = 1e6 / double(frequency) / double(stats.draws);
+      REXLOG_INFO(
+          "gta4-native-shadow-capture: draws/s={:.0f} reused={:.1f}% us/draw: capture={:.2f} "
+          "constants={:.2f} fixed+targets={:.2f} buffers={:.2f} shaders+textures={:.2f}",
+          double(stats.draws) * double(frequency) / double(end - stats.window_begin),
+          100.0 * double(stats.reused) / double(stats.draws), double(stats.total) * us,
+          double(stats.constants) * us, double(stats.fixed_and_targets) * us,
+          double(stats.buffers) * us, double(stats.textures) * us);
+      stats = {};
+      stats.window_begin = end;
     }
   }
 

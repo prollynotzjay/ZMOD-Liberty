@@ -7201,6 +7201,8 @@ extern "C" void sub_82A3E348(PPCContext& ctx, uint8_t* base) {
   command.primitive_restart_index = LoadU32(base, device + 10444) & 0x00FFFFFF;
   command.caller = static_cast<uint32_t>(ctx.lr);
   command.origin_flags = kDrawCommandOriginDirect;
+  if (gta4::native_draw_path::MarkShadowCaster())
+    command.origin_flags |= kDrawCommandOriginShadowCaster;
   command.command_list = 0;
   command.draw_id = call;
 

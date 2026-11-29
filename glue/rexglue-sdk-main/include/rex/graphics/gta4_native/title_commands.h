@@ -364,6 +364,9 @@ void ApplyDrawLightingContext(DrawCommand& command, const LightingContext& conte
 enum DrawCommandOriginFlags : uint32_t {
   kDrawCommandOriginDirect = 0,
   kDrawCommandOriginCachedReplay = 1u << 0,
+  // A shadow caster's geometry from the native draw path (gta4_native_draw_path
+  // 4): the capture may reuse the previous shadow caster's decoded state.
+  kDrawCommandOriginShadowCaster = 1u << 1,
 };
 
 struct ResolveRectangle {

@@ -756,10 +756,12 @@ public class LauncherActivity extends Activity {
             new GraphicsSetting("Native draw path",
                     "Test: draws the shadow casters in native code. Verify keeps the game's "
                             + "drawing and logs any difference; Native geometry also decodes each "
-                            + "draw natively (use Play (Debug Log) for the timings)",
+                            + "draw natively; Compact capture also reuses the previous shadow "
+                            + "draw's state (use Play (Debug Log) for the timings)",
                     new String[] {"gta4_native_draw_path"},
-                    new String[] {"Default", "Off", "Native", "Verify", "Native geometry"},
-                    new String[] {"0", "1", "2", "3"}),
+                    new String[] {"Default", "Off", "Native", "Verify", "Native geometry",
+                            "Compact capture"},
+                    new String[] {"0", "1", "2", "3", "4"}),
             new GraphicsSetting("Reuse pipeline state",
                     "Test: skips re-hashing the draw state when it is the same as the previous "
                             + "draw's. Same picture, a little less CPU time",

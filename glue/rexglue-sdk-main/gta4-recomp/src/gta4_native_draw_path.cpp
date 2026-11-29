@@ -52,6 +52,11 @@
 //      sub_828BFC00 directly with the decoded arguments (skipping the
 //      translated sub_828C42F0 and sub_828E7000); the others go through
 //      sub_828C42F0. Same draws.
+//   4  compact capture: as 3, and each caster's DrawIndexedPrimitive is marked
+//      (kDrawCommandOriginShadowCaster) so the capture reuses the previous
+//      caster's decoded fixed state, targets and shader usage when only
+//      vertex input and constants changed in between (graphics_system.cpp,
+//      ValidateAndCopyCommand; its timings: gta4-native-shadow-capture:).
 // Modes 1-3 log a summary every 10 s (gta4-native-draw-path:), with the time
 // per geometry and the share of it spent in the capture.
 
@@ -72,8 +77,8 @@ REXCVAR_DEFINE_UINT32(gta4_native_draw_path, 0, "GTA IV/Graphics/Native Renderer
                       "Native draw path for the shadow casters (RAGE's override drawable "
                       "draw): 0 = the game's code, 1 = native loop, 2 = verify (the game "
                       "draws, the native loop and geometry decode are compared with it), "
-                      "3 = native loop and geometry draw")
-    .range(0, 3);
+                      "3 = native loop and geometry draw, 4 = as 3 with the compact capture")
+    .range(0, 4);
 
 namespace gta4::native_draw_path {
 namespace {
@@ -177,6 +182,8 @@ thread_local CallCounters g_call;
 thread_local bool g_in_override = false;
 // Inside one such geometry draw: its capture time is counted.
 thread_local bool g_in_geometry = false;
+// Mode 4 for the current sub_828CC1A0 call: its draws are marked.
+thread_local bool g_mark_casters = false;
 // Verify mode: the geometries the game's own code drew during one call, and
 // the decoded draw the current geometry should make.
 thread_local bool g_recording = false;
@@ -283,9 +290,15 @@ void OverrideDraw(PPCContext& ctx, uint8_t* base) {
     return;
   }
   struct OverrideScope {
-    OverrideScope() { g_in_override = true; }
-    ~OverrideScope() { g_in_override = false; }
-  } override_scope;
+    explicit OverrideScope(bool mark) {
+      g_in_override = true;
+      g_mark_casters = mark;
+    }
+    ~OverrideScope() {
+      g_in_override = false;
+      g_mark_casters = false;
+    }
+  } override_scope(mode == 4);
   const uint32_t drawable = ctx.r3.u32;
   const uint32_t matrix = ctx.r4.u32;
   const uint32_t lod = ctx.r5.u32;
@@ -313,7 +326,7 @@ void OverrideDraw(PPCContext& ctx, uint8_t* base) {
   sub_828BD250(ctx, base);
   Walk(base, drawable, lod, bucket, mask, [&ctx, base, mode](uint32_t model, uint32_t g) {
     IndexedDraw draw;
-    if (mode == 3 && DecodeGeometry(base, model, g, draw) && !draw.second_stream) {
+    if (mode >= 3 && DecodeGeometry(base, model, g, draw) && !draw.second_stream) {
       GeometryScope scope;
       ++g_call.direct_draws;
       ctx.r3.u64 = draw.primitive;
@@ -325,7 +338,7 @@ void OverrideDraw(PPCContext& ctx, uint8_t* base) {
       sub_828BFC00(ctx, base);
       return;
     }
-    if (mode == 3) ++g_call.fallback_draws;
+    if (mode >= 3) ++g_call.fallback_draws;
     ctx.r3.u64 = model;
     ctx.r4.u64 = g;
     ctx.lr = kDrawGeometryReturn;
@@ -333,6 +346,8 @@ void OverrideDraw(PPCContext& ctx, uint8_t* base) {
   });
   Flush(mode, false, nullptr, drawable, lod, bucket, mask);
 }
+
+bool MarkShadowCaster() { return g_in_geometry && g_mark_casters; }
 
 uint64_t CaptureBegin() {
   return g_in_geometry ? rex::chrono::Clock::QueryHostTickCount() : 0;

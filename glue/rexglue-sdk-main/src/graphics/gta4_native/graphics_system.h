@@ -2040,6 +2040,25 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   NativeFixedFunctionState producer_last_fixed_state_{};  // command_capture_mutex_
   uint64_t producer_last_fixed_state_hash_ = 0;            // command_capture_mutex_
   bool producer_last_fixed_state_valid_ = false;           // command_capture_mutex_
+  // Native draw path mode 4: the decoded state of the last fully captured
+  // shadow caster. Valid while only shadow casters and their vertex input
+  // follow it (SubmitTitleCommand clears it on anything else).
+  struct ProducerShadowTemplate {
+    bool valid = false;
+    uint32_t device = 0;
+    NativeFixedFunctionState fixed_state{};
+    uint64_t fixed_state_hash = 0;
+    std::array<SurfaceDescriptor, kRenderTargetCount> render_targets{};
+    SurfaceDescriptor depth_stencil{};
+  };
+  ProducerShadowTemplate producer_shadow_template_;  // command_capture_mutex_
+  // Mode 4's capture timings (ticks), logged every 10 s.
+  struct ProducerShadowStats {
+    uint64_t window_begin = 0;
+    uint64_t draws = 0, reused = 0;
+    uint64_t total = 0, constants = 0, fixed_and_targets = 0, buffers = 0, textures = 0;
+  };
+  ProducerShadowStats producer_shadow_stats_;  // command_capture_mutex_
   struct CapacityPointerHash {
     size_t operator()(uintptr_t value) const noexcept { return size_t(NativeMixHash(value)); }
   };
