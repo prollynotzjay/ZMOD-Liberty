@@ -20,8 +20,6 @@ on:
       - '.github/ISSUE_TEMPLATE/**'
       - '.github/workflows/build-macos.yml'
       - '.github/workflows/repository-checks.yml'
-      # Profile recordings only matter to a "pgo: use" build started by hand.
-      - 'os/android/pgo/**'
   workflow_dispatch:
     inputs:
       gpu:
@@ -33,12 +31,12 @@ on:
         description: 'CPU target: compatible = all phones; armv9 = Dimensity 8400 and newer only (faster, crashes on older phones); a715 = Dimensity 8300/9200 class (ARMv9.0) and newer'
         type: choice
         options: [compatible, armv9, a715]
-        default: compatible
+        default: a715
       pgo:
         description: 'Profile-guided optimization: off = normal; generate = recording APK (slower, for collecting a profile); use = optimized with the recordings in os/android/pgo'
         type: choice
         options: ['off', generate, use]
-        default: 'off'
+        default: use
 
 permissions:
   contents: read
@@ -49,7 +47,7 @@ concurrency:
 
 jobs:
   apk:
-    name: APK (${{ inputs.gpu || 'mali' }}, ${{ inputs.cpu || 'compatible' }}, pgo ${{ inputs.pgo || 'off' }})
+    name: APK (${{ inputs.gpu || 'mali' }}, ${{ inputs.cpu || 'a715' }}, pgo ${{ inputs.pgo || 'use' }})
     runs-on: windows-2022
     timeout-minutes: 360
     defaults:
@@ -57,8 +55,11 @@ jobs:
         shell: bash
     env:
       LIBERTY_GPU: ${{ inputs.gpu || 'mali' }}
-      LIBERTY_CPU: ${{ inputs.cpu || 'compatible' }}
-      LIBERTY_PGO: ${{ inputs.pgo || 'off' }}
+      # Pushes build for the test phone (Poco X6 Pro, Dimensity 8300 Ultra:
+      # Cortex-A715/A510) with the profile recordings in os/android/pgo. The
+      # APK does not run on phones with older cores (e.g. Cortex-A78, A77).
+      LIBERTY_CPU: ${{ inputs.cpu || 'a715' }}
+      LIBERTY_PGO: ${{ inputs.pgo || 'use' }}
       NDK_VER: 29.0.14206865
       STRIP: '1'
 
@@ -145,6 +146,7 @@ jobs:
           SUFFIX="$(grep -o 'versionSuffix *= *"[^"]*"' os/android/app/build.gradle.kts | head -1 | sed 's/.*"\(.*\)"/\1/')"
           VERSION="$VERSION$SUFFIX"
           [ "$LIBERTY_CPU" = "armv9" ] && VERSION="$VERSION-armv9"
+          [ "$LIBERTY_CPU" = "a715" ] && VERSION="$VERSION-a715"
           [ "$LIBERTY_PGO" = "generate" ] && VERSION="$VERSION-pgo-recording"
           [ "$LIBERTY_PGO" = "use" ] && VERSION="$VERSION-pgo"
           cp os/android/app/build/outputs/apk/debug/app-debug.apk "ZMOD-Liberty-$VERSION.apk"
