@@ -38,7 +38,9 @@ turned off without a rebuild, and a Debug Log run before and after.
   there is little to win.
 - [ ] **4. Cheaper dirty-state delta and fixed-function hash** (saves ~0.5 ms of
   0.9 ms, low risk). `BuildDirtyStateDeltaUnchecked` 2.3%,
-  `HashFixedFunctionState` 1.6%.
+  `HashFixedFunctionState` 1.6%. The hash half is in (2026-11-29):
+  `gta4_native_fixed_state_memo` reuses the previous draw's hash when the
+  decoded state is equal (launcher: Reuse pipeline state, off by default).
 
 ## Renderer rework: recording thread
 

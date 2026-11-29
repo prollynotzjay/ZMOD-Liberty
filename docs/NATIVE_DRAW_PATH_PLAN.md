@@ -281,6 +281,22 @@ capture alone, with no new command: a draw whose dirty words touch only
 c0-c15 and the vertex input reuses the previous draw's decoded state. That
 helps every pass, not just shadows, and is worth measuring first.
 
+**Middle step, checked against the capture (2026-11-29).** Of the per-draw
+work (run12 shares of the game render thread: buffers 8.6%, constant delta
+5.0%, textures 4.8%, dirty delta 2.3%, fixed-state hash 1.6%):
+- the fixed-state hash can be skipped safely: it is a pure function of the
+  decoded state, so an equal state reuses the previous hash. Done:
+  `gta4_native_fixed_state_memo` (launcher: Reuse pipeline state), ~0.2-0.4 ms.
+- the constant delta and the buffers change on every shadow caster, so they
+  stay.
+- the textures cannot be reused from the previous draw yet: a resolve, an
+  unlock or a texture worker can replace a texture's resource between two
+  draws without any device dirty bit, and `CaptureTextureResource` is what
+  notices it. Reusing them needs the ownership rework (to-do 1b: generation
+  handles), not a capture shortcut.
+So the capture-only route is worth well under 1 ms; the real cut is still
+stage 2, which skips the D3D runtime and builds a compact command.
+
 1. **R1-R4** (one or two sessions): the function map, object layouts and
    first slice, written into this document.
 2. **T1** (a day, plus one run of yours on the PC): Windows build working.
