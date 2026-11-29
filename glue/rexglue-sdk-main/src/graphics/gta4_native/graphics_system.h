@@ -2035,6 +2035,11 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::shared_ptr<const NativePipelineState> SnapshotPipeline(const NativeCommand&, bool);
   NativeOwnedCommands<NativeCommand> current_frame_;
   DirtyStateDelta producer_dirty_delta_;     // command_capture_mutex_
+  // gta4_native_fixed_state_memo: the previous draw's decoded fixed-function
+  // state and its hash; an equal state reuses the hash.
+  NativeFixedFunctionState producer_last_fixed_state_{};  // command_capture_mutex_
+  uint64_t producer_last_fixed_state_hash_ = 0;            // command_capture_mutex_
+  bool producer_last_fixed_state_valid_ = false;           // command_capture_mutex_
   struct CapacityPointerHash {
     size_t operator()(uintptr_t value) const noexcept { return size_t(NativeMixHash(value)); }
   };

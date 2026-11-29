@@ -303,6 +303,11 @@ REXCVAR_DEFINE_BOOL(gta4_native_shared_key_memo, true, "GTA IV/Graphics/Native R
 REXCVAR_DEFINE_BOOL(gta4_native_upload_memo_first, true, "GTA IV/Graphics/Native Renderer",
                     "Bind a vertex/index buffer straight from its memoized persistent GPU copy, "
                     "before the frame's upload map and the persistent map");
+// Shadow casters and most opaque draws keep the same fixed-function state for
+// long runs; comparing it with the previous draw's is cheaper than hashing it.
+REXCVAR_DEFINE_BOOL(gta4_native_fixed_state_memo, false, "GTA IV/Graphics/Native Renderer",
+                    "Reuse the previous draw's fixed-function state hash when the decoded "
+                    "state is equal (same result, less hashing per draw)");
 REXCVAR_DEFINE_BOOL(gta4_native_fold_depth_clears, true, "GTA IV/Graphics/Native Renderer",
                     "Clear depth/stencil through the rendering scope's load op when a scope opens "
                     "on a full-target clear, so Turnip keeps LRZ for the pass");
@@ -5343,8 +5348,18 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
             DirtyStateComponentBit(DirtyStateComponent::kIntegerConstants);
       }
       native_command.fixed_function_state = DecodeFixedFunctionState(device_state);
-      native_command.captured_fixed_function_state_hash =
-          HashFixedFunctionState(native_command.fixed_function_state);
+      // Equal state, equal hash: correct by construction (the hash is a pure
+      // function of the decoded state), so no dirty bits are trusted here.
+      if (REXCVAR_GET(gta4_native_fixed_state_memo) && producer_last_fixed_state_valid_ &&
+          native_command.fixed_function_state == producer_last_fixed_state_) {
+        native_command.captured_fixed_function_state_hash = producer_last_fixed_state_hash_;
+      } else {
+        native_command.captured_fixed_function_state_hash =
+            HashFixedFunctionState(native_command.fixed_function_state);
+        producer_last_fixed_state_ = native_command.fixed_function_state;
+        producer_last_fixed_state_hash_ = native_command.captured_fixed_function_state_hash;
+        producer_last_fixed_state_valid_ = true;
+      }
     }
     for (uint32_t index = 0; index < kRenderTargetCount; ++index) {
       native_command.snapshot_render_targets[index] = CaptureSurfaceDescriptor(
