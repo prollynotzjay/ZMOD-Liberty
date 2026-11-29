@@ -266,12 +266,13 @@ void Record(uint8_t* base, const Pending& pending, uint64_t draws, uint64_t tick
     }
   }
   // Model draw paths and override shader sets per phase.
-  std::vector<std::pair<uint64_t, DrawKey>> draws;
-  for (const auto& [key, count] : model_draws) draws.emplace_back(count, key);
-  std::sort(draws.rbegin(), draws.rend(),
+  // (Not "draws": that is this function's parameter.)
+  std::vector<std::pair<uint64_t, DrawKey>> draw_paths;
+  for (const auto& [key, count] : model_draws) draw_paths.emplace_back(count, key);
+  std::sort(draw_paths.rbegin(), draw_paths.rend(),
             [](const auto& a, const auto& b) { return a.first < b.first; });
-  if (draws.size() > 40) draws.resize(40);
-  for (const auto& [count, key] : draws) {
+  if (draw_paths.size() > 40) draw_paths.resize(40);
+  for (const auto& [count, key] : draw_paths) {
     static const char* const kPath[] = {"normal(828D41A8)", "override(828CC1A0)", "override-set"};
     REXLOG_INFO("gta4-dl-census: draw-path phase={} path={} override={:08X} caller={:08X} "
                 "per-s={:.1f}",
