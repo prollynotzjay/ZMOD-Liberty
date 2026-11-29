@@ -209,22 +209,10 @@ REXCVAR_DEFINE_UINT32(gta4_profile_native_capture_delay_seconds, 0, "GTA IV/Diag
                       "trigger set before launch captures gameplay instead of loading screens");
 REXCVAR_DEFINE_BOOL(gta4_native_dump_shaders, false, "GTA IV/Diagnostics",
                     "TEMP: write every registered stock shader's SPIR-V to spv/ in the user folder");
-REXCVAR_DEFINE_UINT32(gta4_native_water_reflection_interval, 1, "GTA IV/Graphics/Reflections",
-                      "Re-render the water reflection every N frames (1 = every frame); in between "
-                      "the previous reflection is reused. 0 = off: only the clear remains")
-    .range(0, 4);
 REXCVAR_DEFINE_UINT32(gta4_native_shadow_interval, 1, "GTA IV/Graphics/Shadows",
                       "Redraw the sun shadow map every N frames (1 = every frame); skipped "
                       "frames keep the previous map, so fast movers' shadows may lag. 0 = off: "
                       "the map is only cleared, so nothing casts a sun shadow")
-    .range(0, 4);
-REXCVAR_DEFINE_BOOL(gta4_reflection_cpu_skip, true, "GTA IV/Graphics/Reflections",
-                    "Apply the water and environment reflection intervals in the title hooks: "
-                    "on skipped frames the game's reflection draws do not run at all (saves "
-                    "render thread time), instead of being drawn and then dropped here");
-REXCVAR_DEFINE_UINT32(gta4_native_environment_reflection_interval, 1, "GTA IV/Graphics/Reflections",
-                      "Re-render the environment (vehicle) reflection every N frames; the cubemap "
-                      "keeps its previous capture in between. 0 = off: only the clear remains")
     .range(0, 4);
 REXCVAR_DEFINE_BOOL(gta4_native_stage_draw_commands, true, "GTA IV/Graphics/Native Renderer",
                     "Publish captured title commands to the render worker in batches (one "
@@ -4903,8 +4891,8 @@ bool Gta4NativeGraphicsSystem::SkipShadowCapture(const void* command, size_t com
   // still run, so it holds the cleared value (no sun shadow).
   const uint32_t interval = REXCVAR_GET(gta4_native_shadow_interval);
   if (interval == 1) {
-    if (sun_shadow_frame_skipped.load(std::memory_order_relaxed))
-      sun_shadow_frame_skipped.store(false, std::memory_order_relaxed);
+    if (SunShadowFrameSkipped().load(std::memory_order_relaxed))
+      SunShadowFrameSkipped().store(false, std::memory_order_relaxed);
     return false;
   }
   if (command_size < sizeof(CommandHeader)) return false;
@@ -4913,7 +4901,7 @@ bool Gta4NativeGraphicsSystem::SkipShadowCapture(const void* command, size_t com
   if (header.type == CommandType::kPresent) {
     ++producer_shadow_frame_;
     // The next frame's choice, for the hooks' caster skip (sun_shadow_skip.h).
-    sun_shadow_frame_skipped.store(interval == 0 || producer_shadow_frame_ % interval != 0,
+    SunShadowFrameSkipped().store(interval == 0 || producer_shadow_frame_ % interval != 0,
                                    std::memory_order_relaxed);
     return false;
   }
@@ -4945,7 +4933,7 @@ bool Gta4NativeGraphicsSystem::SkipShadowCapture(const void* command, size_t com
       const SurfaceDescriptor depth = CaptureSurfaceDescriptor(depth_handle);
       if (depth.width < 512 || depth.width != depth.height) return false;
       producer_shadow_depth_handle_ = depth_handle;
-      sun_shadow_depth_handle.store(depth_handle, std::memory_order_relaxed);
+      SunShadowDepthHandle().store(depth_handle, std::memory_order_relaxed);
     }
   } else if (off || depth_handle != producer_shadow_depth_handle_) {
     return false;  // clears always run when off

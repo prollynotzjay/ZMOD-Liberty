@@ -7830,9 +7830,9 @@ std::atomic<uint64_t> g_reflection_draws_skipped{0};
 
 bool SunShadowSkipped(uint8_t* base, uint32_t device) {
   using namespace rex::graphics::gta4_native;
-  if (!sun_shadow_frame_skipped.load(std::memory_order_relaxed)) return false;
+  if (!SunShadowFrameSkipped().load(std::memory_order_relaxed)) return false;
   if (!REXCVAR_GET(gta4_shadow_cpu_skip)) return false;
-  const uint32_t handle = sun_shadow_depth_handle.load(std::memory_order_relaxed);
+  const uint32_t handle = SunShadowDepthHandle().load(std::memory_order_relaxed);
   // As SkipShadowCapture tells the sun map: depth only, into that surface.
   return handle && LoadU32(base, device + 12432) == 0 && LoadU32(base, device + 12448) == handle;
 }
