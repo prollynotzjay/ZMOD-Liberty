@@ -518,3 +518,72 @@ extern "C" void sub_82511CD8(PPCContext& ctx, uint8_t* base) {
 // Mechanically derived complete functions. Only the preload operand and queue
 // ranking sites differ; the generator verifies source hashes and site counts.
 #include "gta4_streaming_guest.inc"
+
+// CLoaderDirect vfunc 11 (0x826799E0, "flush" in the Rust rewrite's
+// streaming.rs): waits for every queued read and finishes it, oldest first.
+// RAGE polls the oldest read's event with a zero timeout (0x82849790 calls
+// WaitForSingleObject 0x82A13040 with 0 ms) and sleeps 10 ms (0x82849918)
+// when it is not done, so each finished read can wait up to 10 ms to be
+// noticed. It runs when the game has to load an area at once (loading
+// screens, teleports, mission starts). FusionFix (memory.ixx,
+// StreamingReadWait) fixes the PC game's copy of this loop by waiting on the
+// event itself; gta4_streaming_wait_reads does the same: a 10 ms wait that
+// returns as soon as the read finishes, and no sleep. The loop, from the
+// generated sub_826799E0: the queue is a ring of 8 slot pointers at
+// loader + 12564, its head index at +36 and its count at +40 (the loop runs
+// while the count is not 0); a slot's event is at +12; 0x82679908 finishes the
+// read at the queue's head.
+REXCVAR_DEFINE_BOOL(gta4_streaming_wait_reads, false, "GTA IV/Streaming",
+                    "When the game loads an area at once, wait on each read and continue as soon "
+                    "as it finishes, instead of checking and sleeping 10 ms in between");
+
+extern "C" void sub_826799E0(PPCContext& ctx, uint8_t* base) {
+  if (!REXCVAR_GET(gta4_streaming_wait_reads)) {
+    __imp__sub_826799E0(ctx, base);
+    return;
+  }
+  constexpr uint32_t kQueue = 12564, kHead = 36, kCount = 40, kSlotEvent = 12;
+  constexpr uint32_t kRingSize = 8, kWaitMs = 10;
+  constexpr uint32_t kFinishReturn = 0x82679A6C, kWaitReturn = 0x828497BC;
+  constexpr uint32_t kWaitTimeout = 0x102;  // WAIT_TIMEOUT
+  const uint32_t loader = ctx.r3.u32;
+  const uint32_t queue = loader + kQueue;
+  while (REX_LOAD_U32(queue + kCount) != 0) {
+    uint32_t next = REX_LOAD_U32(queue + kHead) + 1;
+    if (next == kRingSize) next = 0;
+    const uint32_t slot = REX_LOAD_U32(queue + next * 4);
+    const uint32_t event = REX_LOAD_U32(slot + kSlotEvent);
+    if (!event) {
+      // As the original: a slot without an event is never done; it sleeps.
+      ctx.r3.u64 = kWaitMs;
+      sub_82849918(ctx, base);
+      continue;
+    }
+    ctx.r3.u64 = event;
+    ctx.r4.u64 = kWaitMs;
+    ctx.lr = kWaitReturn;
+    sub_82A13040(ctx, base);
+    const uint32_t result = ctx.r3.u32;
+    if (result != 0) {
+      // Not signalled within 10 ms: wait again. Anything but a timeout (a
+      // failed wait) sleeps as the original does, so it never spins.
+      if (result != kWaitTimeout) {
+        ctx.r3.u64 = kWaitMs;
+        sub_82849918(ctx, base);
+      }
+      continue;
+    }
+    uint32_t head = REX_LOAD_U32(queue + kHead) + 1;
+    const uint32_t count = REX_LOAD_U32(queue + kCount) - 1;
+    REX_STORE_U32(queue + kHead, head);
+    REX_STORE_U32(queue + kCount, count);
+    if (head == kRingSize) {
+      head = 0;
+      REX_STORE_U32(queue + kHead, head);
+    }
+    ctx.r3.u64 = loader;
+    ctx.r4.u64 = REX_LOAD_U32(queue + head * 4);
+    ctx.lr = kFinishReturn;
+    sub_82679908(ctx, base);
+  }
+}

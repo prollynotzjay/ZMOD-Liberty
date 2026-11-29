@@ -753,6 +753,13 @@ public class LauncherActivity extends Activity {
                     new String[] {"kernel_critical_section_spins"},
                     new String[] {"Default", "Short", "Medium", "Long"},
                     new String[] {"256", "1024", "4096"}),
+            new GraphicsSetting("Faster area loads",
+                    "Test: when the game loads an area at once (loading screens, teleports, "
+                            + "mission starts), continue as soon as each file read finishes "
+                            + "instead of checking every 10 ms",
+                    new String[] {"gta4_streaming_wait_reads"},
+                    new String[] {"Default", "Off", "On"},
+                    new String[] {"false", "true"}),
             new GraphicsSetting("Frame threads on big cores",
                     "Test: the busiest game threads share the fast cores and stay off the slow "
                             + "ones, re-pinned every second. Aimed at the long frames that make "
@@ -922,6 +929,7 @@ public class LauncherActivity extends Activity {
             case "Heat guard":
             case "Thread waiting":
             case "Lock waiting":
+            case "Faster area loads":
             case "Frame threads on big cores":
             case "Native draw path":
             case "Reuse pipeline state":
