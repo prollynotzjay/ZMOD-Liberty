@@ -10,7 +10,11 @@ name: Android APK
 # Caching: ccache keeps the compiled objects by content (out/ccache). The build
 # folder itself is not cached: a checkout gives every source a new timestamp,
 # so Ninja would recompile everything from a restored folder anyway (the
-# earlier out/build cache saved almost nothing and helped no run).
+# earlier out/build cache saved almost nothing and helped no run). Only its two
+# ThinLTO caches are kept: libmain and the renderer are linked with ThinLTO,
+# whose per-module code generation ccache cannot cache; the linker's own cache
+# (--thinlto-cache-dir, keyed by module content and flags) reuses every module
+# that did not change. Gradle's downloads are cached by setup-java.
 
 on:
   push:
@@ -98,6 +102,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            os/android/*.gradle.kts
+            os/android/app/*.gradle.kts
+            os/android/gradle/wrapper/gradle-wrapper.properties
 
       - name: Install Android SDK platform and NDK r29
         run: |
@@ -122,6 +131,8 @@ jobs:
           path: |
             out/ccache
             out/host-tools
+            out/build/android-arm64/thinlto-cache
+            out/build/android-arm64/thinlto-cache-renderer
           key: android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-${{ github.sha }}
           restore-keys: |
             android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-
@@ -175,7 +186,7 @@ jobs:
         if: always()
         run: |
           ccache --show-stats || true
-          du -sh out/ccache out/host-tools 2>/dev/null || true
+          du -sh out/ccache out/host-tools out/build/android-arm64/thinlto-cache* 2>/dev/null || true
 
       - name: Save compiler cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
@@ -184,6 +195,8 @@ jobs:
           path: |
             out/ccache
             out/host-tools
+            out/build/android-arm64/thinlto-cache
+            out/build/android-arm64/thinlto-cache-renderer
           key: android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-${{ github.sha }}
 
       - name: Package the APK
