@@ -175,8 +175,15 @@ public class LibertyActivity extends SDLActivity {
         }
         report.append("result: ").append(problem == null ? "driver usable, starting the game"
                 : "cannot start: " + problem.replace('\n', ' ')).append('\n');
+        // Logged separately above, one line each ("launch argument: ..."), so
+        // only the file gets the full list here.
+        StringBuilder fileReport = new StringBuilder(report);
+        fileReport.append("arguments (").append(mArguments.length).append("):\n");
+        for (String argument : mArguments) {
+            fileReport.append("  ").append(argument).append('\n');
+        }
         try (OutputStream out = new FileOutputStream(new File(mDataRoot, LAUNCH_REPORT))) {
-            out.write(report.toString().getBytes(StandardCharsets.UTF_8));
+            out.write(fileReport.toString().getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             Log.w(TAG, "writing the launch report failed", e);
         }
@@ -413,6 +420,12 @@ public class LibertyActivity extends SDLActivity {
         }
         Log.i(TAG, "data=" + dataRoot + " resources=" + resources
                 + " args=" + mArguments.length + " driver=" + mDriverMode);
+        // The final settings the game starts with (args.txt, then the launcher's
+        // graphics.txt / overlay.txt choices, duplicates removed), one per line so
+        // a debug log shows exact values and logcat never truncates a long list.
+        for (String argument : mArguments) {
+            Log.i(TAG, "launch argument: " + argument);
+        }
     }
 
     /**
