@@ -25,6 +25,14 @@
 //   2  verify: the game's code draws; the native loop only lists the
 //      geometries it would draw, and the two lists are compared. Mismatches
 //      and a summary every 10 s are logged (gta4-native-draw-path:).
+//      Also stage 2's first check: which device state changed before each
+//      caster's draw. The device's dirty words (device + 8 * i, consumed and
+//      cleared by every draw) are read when the geometry draw starts, so they
+//      hold everything set since the previous draw: word 0 vertex constant
+//      groups (c0-c15 are the world matrices), word 1 pixel constants, word 2
+//      samplers and fixed state, word 3 texture fetches, word 4 booleans and
+//      integers. If words 1-4 stay 0 across casters, a compact command that
+//      carries only the matrices and the vertex input is enough.
 //
 // Stage 2 replaces sub_828C42F0's per-geometry D3D path with one compact
 // command (matrices, declaration, buffers, index count); that is where the
@@ -64,6 +72,8 @@ constexpr uint32_t kShaderBucketOffset = 9;         // u8
 // caller from the link register.
 constexpr uint32_t kSetMatrixReturn = 0x828CC1C8;
 constexpr uint32_t kDrawGeometryReturn = 0x828CC26C;
+constexpr uint32_t kDeviceGlobal = 0x831C22A4;  // sub_828BFC00: lwz r3,8868(r31)
+constexpr uint32_t kDirtyWordCount = 5;
 
 // One geometry draw: the model and the geometry index (sub_828C42F0's r3, r4).
 using Geometry = std::pair<uint32_t, uint32_t>;
@@ -99,11 +109,16 @@ void Walk(uint8_t* base, uint32_t drawable, uint32_t lod, int32_t bucket, uint32
 // Verify mode: the geometries the game's own code drew during one call.
 thread_local bool g_recording = false;
 thread_local std::vector<Geometry> g_recorded;
+// Dirty words seen at the casters' draws during one call (verify mode).
+thread_local uint64_t g_dirty_or[kDirtyWordCount] = {};
+thread_local uint64_t g_casters_vertex_only = 0;  // words 1-4 all 0
 
 struct Stats {
   std::mutex mutex;
   uint64_t window_begin = 0;
   uint64_t calls = 0, geometries = 0, mismatched_calls = 0, logged = 0;
+  uint64_t casters_vertex_only = 0;
+  uint64_t dirty_or[kDirtyWordCount] = {};
 };
 Stats g_stats;
 
@@ -113,6 +128,8 @@ void NoteVerify(size_t geometries, bool mismatch, const std::vector<Geometry>& n
   std::lock_guard lock(g_stats.mutex);
   ++g_stats.calls;
   g_stats.geometries += geometries;
+  g_stats.casters_vertex_only += g_casters_vertex_only;
+  for (uint32_t word = 0; word < kDirtyWordCount; ++word) g_stats.dirty_or[word] |= g_dirty_or[word];
   if (mismatch) {
     ++g_stats.mismatched_calls;
     if (g_stats.logged < 32) {
@@ -140,10 +157,17 @@ void NoteVerify(size_t geometries, bool mismatch, const std::vector<Geometry>& n
   const double seconds = double(now - g_stats.window_begin) / double(frequency);
   REXLOG_INFO(
       "gta4-native-draw-path: verify calls/s={:.1f} geometries/s={:.1f} "
-      "mismatched-calls={}",
-      g_stats.calls / seconds, g_stats.geometries / seconds, g_stats.mismatched_calls);
+      "mismatched-calls={} vertex-only-casters={:.1f}% dirty-or={:016X},{:016X},{:016X},"
+      "{:016X},{:016X}",
+      g_stats.calls / seconds, g_stats.geometries / seconds, g_stats.mismatched_calls,
+      g_stats.geometries ? 100.0 * double(g_stats.casters_vertex_only) / double(g_stats.geometries)
+                         : 0.0,
+      g_stats.dirty_or[0], g_stats.dirty_or[1], g_stats.dirty_or[2], g_stats.dirty_or[3],
+      g_stats.dirty_or[4]);
   g_stats.window_begin = now;
   g_stats.calls = g_stats.geometries = g_stats.mismatched_calls = 0;
+  g_stats.casters_vertex_only = 0;
+  for (uint64_t& word : g_stats.dirty_or) word = 0;
 }
 
 }  // namespace
@@ -165,6 +189,8 @@ void OverrideDraw(PPCContext& ctx, uint8_t* base) {
     Walk(base, drawable, lod, bucket, mask,
          [&native](uint32_t model, uint32_t geometry) { native.emplace_back(model, geometry); });
     g_recorded.clear();
+    g_casters_vertex_only = 0;
+    for (uint64_t& word : g_dirty_or) word = 0;
     g_recording = true;
     __imp__sub_828CC1A0(ctx, base);
     g_recording = false;
@@ -191,7 +217,19 @@ void OverrideDraw(PPCContext& ctx, uint8_t* base) {
 
 // Verify mode: note each geometry the game's own sub_828CC1A0 draws.
 extern "C" void sub_828C42F0(PPCContext& ctx, uint8_t* base) {
-  if (gta4::native_draw_path::g_recording)
-    gta4::native_draw_path::g_recorded.emplace_back(ctx.r3.u32, ctx.r4.u32);
+  namespace ndp = gta4::native_draw_path;
+  if (ndp::g_recording) {
+    ndp::g_recorded.emplace_back(ctx.r3.u32, ctx.r4.u32);
+    // What was set since the previous draw (stage 2's check, see the top).
+    if (const uint32_t device = REX_LOAD_U32(ndp::kDeviceGlobal)) {
+      bool vertex_only = true;
+      for (uint32_t word = 0; word < ndp::kDirtyWordCount; ++word) {
+        const uint64_t bits = REX_LOAD_U64(device + word * 8);
+        ndp::g_dirty_or[word] |= bits;
+        if (word && bits) vertex_only = false;
+      }
+      if (vertex_only) ++ndp::g_casters_vertex_only;
+    }
+  }
   __imp__sub_828C42F0(ctx, base);
 }
