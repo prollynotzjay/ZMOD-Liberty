@@ -39,6 +39,7 @@ set(GTA4_APP_SOURCES
     src/gta4_multiplayer_64_hooks.cpp
     src/gta4_online_hooks.cpp
     src/gta4_native_hooks.cpp
+    src/gta4_native_draw_path.cpp
     src/gta4_population_hooks.cpp
     src/gta4_hack_registry.cpp
     src/gta4_streaming_diagnostics.cpp

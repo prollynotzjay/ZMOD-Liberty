@@ -192,8 +192,17 @@ others, so the native path computes and uploads it the same way.
 ## 4. Testing on the PC instead of the phone
 
 The project also builds for Windows (`CMakePresets.json`: `x64-Clang-Release`),
-and this PC has an RTX 4050 with Vulkan. The renderer and hooks are the same
-code; only the Android platform layer differs.
+and this PC has an RTX 4050 with Vulkan.
+
+**Correction (2026-11-29):** the Windows preset builds the old desktop app
+(`LibertyRecomp/`), not the gta4-native renderer and hooks. Only macOS and
+Android build the RexGlue consumer (`CMakeLists.txt`, the `GRAINE` branches;
+`gta4-recomp/CMakeLists.txt` creates the app target only for Apple and
+Android). T1 therefore first needs a Windows branch for the gta4-recomp app.
+The RexGlue runtime has Windows platform files (`src/core/*_win.cpp`), so it
+looks feasible, but nothing has been tried. This PC also has no build tools
+yet (the VS 2022 Build Tools folder is empty, no Windows SDK, CMake or Ninja).
+Until then, every check runs on the phone.
 
 - [ ] **T1. Windows CI build.** Add a workflow that builds `x64-Clang-Release`
   on a GitHub Windows runner and uploads the game folder as an artifact (no
@@ -212,6 +221,19 @@ code; only the Android platform layer differs.
   differently from an RTX 4050. Use it at milestones, not for every fix.
 
 ## 5. Build order
+
+**Status (2026-11-29).** Stage 1 of the shadow slice is in
+(`gta4-recomp/src/gta4_native_draw_path.cpp`, `gta4_native_draw_path` cvar,
+default 0): `sub_828CC1A0`'s loop runs natively, read instruction by
+instruction from the generated code. Mode 1 runs the native loop and still
+calls the game's matrix setter and per-geometry draw (`sub_828C42F0`), so the
+captured draws are unchanged; it saves only the translated loop. Mode 2
+(verify) lets the game draw and compares the native loop's geometry list with
+the one the game drew, logging `gta4-native-draw-path:` mismatches and a
+summary every 10 s. Next, on the phone: a Debug Log run with mode 2 (zero
+mismatches proves the walk and the R2 layouts), then mode 1 (same image).
+Stage 2 replaces `sub_828C42F0`'s per-geometry D3D path with one compact
+command; that is where the ~6 µs per draw goes.
 
 1. **R1-R4** (one or two sessions): the function map, object layouts and
    first slice, written into this document.

@@ -21,6 +21,7 @@
 #include "gta4_draw_census.h"
 #include "gta4_init.h"
 #include "gta4_gpu_pass_context.h"
+#include "gta4_native_draw_path.h"
 
 namespace {
 
@@ -377,12 +378,13 @@ void NoteOverrideSet(uint32_t shader, uint32_t caller) {
 }
 }  // namespace gta4::draw_census
 
-// Override path of the drawable draw (no per-material binding). Census only.
+// Override path of the drawable draw (no per-material binding): census, then
+// the game's code or the native draw path (gta4_native_draw_path).
 extern "C" void sub_828CC1A0(PPCContext& ctx, uint8_t* base) {
   if (gta4::draw_census::Enabled())
     gta4::draw_census::NoteModelDraw(1, REX_LOAD_U32(gta4::draw_census::kOverrideShaderGlobal),
                                      uint32_t(ctx.lr));
-  __imp__sub_828CC1A0(ctx, base);
+  gta4::native_draw_path::OverrideDraw(ctx, base);
 }
 
 // Sets RAGE's override shader (called through a generic callback command).
