@@ -48,6 +48,7 @@
 
 #include "gta4_init.h"
 #include "gta4_draw_census.h"
+#include "gta4_native_draw_path.h"
 #include "gta4_gpu_pass_context.h"
 #include "gta4_aspect_hooks.h"
 #include "gta4_aspect_resolution.h"
@@ -4640,6 +4641,8 @@ extern "C" void sub_828E7000(PPCContext& ctx, uint8_t* base) {
 
 extern "C" void sub_828BFC00(PPCContext& ctx, uint8_t* base) {
   LogKnownOffscreenTransformBoundary("offscreen-boundary-indexed-entry", ctx, base, ctx.r3.u32);
+  gta4::native_draw_path::NoteIndexedDraw(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                          ctx.r7.u32);
   __imp__sub_828BFC00(ctx, base);
 }
 
@@ -7262,7 +7265,9 @@ extern "C" void sub_82A3E348(PPCContext& ctx, uint8_t* base) {
         transform_before[14], transform_before[15]);
   }
   temporal_host::Draw(base,command.device);
+  const uint64_t shadow_capture = gta4::native_draw_path::CaptureBegin();
   SubmitNativeCommand(command);
+  gta4::native_draw_path::CaptureEnd(shadow_capture);
 }
 
 extern "C" void sub_82A457B0(PPCContext& ctx, uint8_t* base) {
