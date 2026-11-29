@@ -249,6 +249,41 @@ Open questions before deciding: how far upstream's renderer layout (now
 `graphics_system.cpp`, and how much of the producer depends on Metal-side
 state.
 
+### Porting check: how much the producer depends on upstream (2026-11-29)
+
+Read from upstream `effc58146`.
+- **Size:** the producer is 5,115 lines in 33 `gta4_scene_*` files, plus two
+  generated ones (`gta4_scene_procedures.inc`, `gta4_scene_triangle_writers.inc`,
+  made by `tools/lower_scene_*.py`), plus 2,193 lines of packet and pass-graph
+  types in `src/graphics/gta4_native/scene/` and five new public headers
+  (`scene_context.h`, `scene_publication.h`, `scene_resource_stamps.h`,
+  `scene_command_requirements.h`, `postfx_resolve.h`).
+- **Shared headers barely drifted:** this fork already has upstream's `core/`
+  split. `core/geometry.h` and `gpu_pass_origin.h` are identical; `draw_state.h`
+  (two Metal constants, an offset argument for `DecodeFixedState`),
+  `title_commands.h` (ABI 33 -> 34, `SurfaceDescriptor ==`, a resolve content
+  source) and `temporal_commands.h` differ by small additions. The scene types
+  depend only on these, so they can be copied over as they are.
+- **The producer itself is woven into upstream's `gta4_native_hooks.cpp`:**
+  ~20 `#include "gta4_scene_*.inc"` points and 39 `UsesSceneBackend()`
+  switches across models, materials, the matrix setter, post-processing,
+  rectangles, full-screen passes, deferred lighting, clears and resolves.
+  That file differs from this fork's by ~1,580 lines.
+- **It is all or nothing:** `UsesSceneBackend()` is true when the renderer's
+  `GetTitleSceneAbi()` returns the publication ABI, and then every one of
+  those sites sends packets instead of D3D calls. A Vulkan consumer would have
+  to draw everything (scene, deferred lighting, post-processing, UI) before
+  any frame works. This fork's `IGraphicsSystem` also lacks
+  `GetTitleSceneAbi` / `SubmitTitleScene`.
+- **Rust:** `gta4_scene_view.rs` (the large-steal-car-4 viewport math) is
+  built only for the Apple target; the producer does not need it.
+
+So: the types port cheaply; the producer ports only together with upstream's
+hooks file (in effect a rebase of the hooks onto upstream) and a complete
+Vulkan consumer. Stage 2 for shadows stays the near-term route, built on the
+copied `scene/` types (its command becomes one `scene` packet), so a later
+switch to upstream's producer keeps the Vulkan side.
+
 ## 5. Build order
 
 **Status (2026-11-29).** Stage 1 of the shadow slice is in
