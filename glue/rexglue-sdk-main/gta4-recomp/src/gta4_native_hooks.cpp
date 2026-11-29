@@ -2702,9 +2702,12 @@ SupersampledExtent GetNativePrimaryPhysicalExtent(uint32_t logical_width, uint32
 void ApplyShadowDistanceScale(uint8_t* base) {
   // Below the stock range the shadow volume no longer contains tall nearby
   // casters: vehicle and ped shadows sink into the ground, leaving a sliver
-  // under the body. Only longer ranges are allowed.
-  const double configured_scale = std::max(
-      1.0, REXCVAR_GET(gta4_shadow_distance_scale) * REXCVAR_GET(gta4_shadow_distance_guard_factor));
+  // under the body. Above it the sun's shadow camera moves past the 256 m the
+  // retail receivers' fade assumes and every sun shadow fades out (upstream
+  // 29d7a155c). Saved configs may hold other values, so it is clamped here.
+  const double configured_scale = std::clamp(
+      REXCVAR_GET(gta4_shadow_distance_scale) * REXCVAR_GET(gta4_shadow_distance_guard_factor),
+      1.0, 1.0);
   static std::mutex shadow_range_mutex;
   static bool originals_captured = false;
   static std::array<float, kNativeShadowContextCount> original_ranges{};
