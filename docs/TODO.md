@@ -110,6 +110,80 @@ Expected total: game render thread ~23 → ~17 ms, recorder ~20 → ~14 ms
 (including shadows every 2nd frame). Then:
 
 - [ ] **40 FPS frame cap option.** 40 divides 120 Hz evenly; try it once 1-6 land.
+  Needs the above-30 FPS gameplay fixes first (below).
+
+## Stutter and scheduling (run15, 2026-11-28)
+
+run15 (`profiling/2026-11-28-mali-g615/run15-baseline-720p`, 1280x575, FXAA,
+ped density 30%, draw distance 60%): average 30 FPS but 1% low 13-15 FPS,
+from ~15-20 frames of 50-90 ms per 1024. In those frames the recorder's
+`record` is 38-89 ms and the title thread is slow too, with no new pipelines,
+textures or disk reads: the cores were slow, not the work bigger. 4 of 21 long
+frames sampled the recorder on a little core (0-2), and core 7 often read
+400-1300 MHz. The CPU caps fell from 2.2/2.7 GHz (little/big) to 1.3/2.3 GHz
+within 2 minutes; the prime core never got above 2.7 GHz (rated 3.35).
+
+- [ ] **Thread pinning rework** (from the Dark Souls II recomp's
+  `ds2_affinity.cpp`). Today `gta4_thread_pinning` is off by default, and when
+  on it gives each of the busiest threads one core of its own, fastest first:
+  the busiest thread alone on core 7. DS2 measured that layout as the worst
+  (Android parks a lone prime core; a thread allowed only there waits for it,
+  50-65 ms stalls). Instead: the frame threads (game render thread, recorder,
+  render worker, game main thread) on cores 4-7 as a group, never one core
+  alone; everything else, audio included, unchanged. Re-check once a second
+  and re-pin threads whose mask Android reset (moving the app between cpusets
+  resets every thread to all cores; log when it happens). New cvar mode so
+  off / old / group can be compared. Check: 1% low against run15's 13-15 FPS.
+- [ ] **uclamp.min experiment** (DS2's `ds2_sched_hints.cpp`, also only an
+  experiment there): `sched_setattr` uclamp.min on the same frame threads, so
+  the scheduler keeps them on fast cores at a minimum clock between bursts.
+  First check that Android lets an app raise it for its own threads.
+- [ ] **Game Turbo test** (no code). Xiaomi's thermal daemon picks limits per
+  app; run15 had the prime core capped at 2.7 GHz from the start. Same route
+  with Game Turbo set to Performance, fresh and after 15 minutes.
+- [ ] **Phase 26** (7.6 ms/frame on the title thread, no draws, 4 DCs). Its
+  DC classes are now in the census; the next Debug Log run tells a wait (the
+  frame limiter, a GPU sync) from work.
+
+## Loading
+
+- [ ] **Streaming reads: wait instead of poll + sleep** (FusionFix
+  `memory.ixx`, `StreamingReadWait`: "shorter hitches when the game has to
+  load the area at once", much faster loading screens). The Xbox code has the
+  same loop: `sub_826799E0` walks a ring of 8 reads, polls each read's
+  semaphore with `sub_82849790` (`sub_82A13040(handle, 0)`, a zero timeout),
+  and calls `Sleep(10)` (`sub_82849918`) when it is not done, so a finished
+  read can wait up to 10 ms to be noticed. Replace it natively
+  (`REX_HOOK_RAW`): wait on the semaphore with a 10 ms timeout, no sleep.
+  Behind a cvar. Check: loading screen time and the hitch after a teleport or
+  mission start. Probably not the in-game long frames (no reads in them).
+- [ ] **Loading screen flushes** (FusionFix `loadingdelays.ixx`): the PC game
+  sets the loading render function every frame while faded out, and each call
+  waits for four render-thread frames, twice. Find the Xbox equivalent and
+  skip the call when nothing changes.
+
+## Above 30 FPS (before any cap above 30)
+
+- [ ] **Port the high frame rate gameplay fixes.** The old desktop app has 11
+  in `LibertyRecomp/patches/gta4_fps_*` (camera shake, drunk steering,
+  helicopter, ladder, loading UI, pathfinding, physics, police blip, vehicle
+  camera, water force, water particles); the Android app (`gta4-recomp`) has
+  none. Also FusionFix's `frameratevigilante.ixx`: the game's millisecond
+  timers drop the fraction of each frame's step (an endless loading screen
+  around some cutscenes above 30 FPS), peds shot at stay in cover for good
+  above 30 FPS, camera springs. Check each against the Xbox code.
+
+## GPU on Mali (later: not the limit at 30 FPS, but heat and 40/60 FPS)
+
+- [ ] **Fixed-rate compression of render targets** (Arm AFRC, via
+  `VK_EXT_image_compression_control`, which the G615 driver offers). Tried as
+  an option by the DS2 recomp (v0.5.9); watch for colour banding.
+- [ ] **MSAA resolves inside the render pass** (`resolveImageView` on the
+  rendering attachment) instead of separate resolves: resolves are 5.3 of
+  15.3 ms GPU per frame (run6b). Also an option in DS2 0.5.9 ("fewer render
+  target copies").
+- [ ] **Store op DONT_CARE** for attachments not read again in the frame;
+  every pass stores colour, depth and stencil today.
 
 ## Performance options
 
@@ -129,6 +203,17 @@ Expected total: game render thread ~23 → ~17 ms, recorder ~20 → ~14 ms
   shadow (21) 6.95 for ~1100 draws, scene-to-gbuffer (31) 5.1, draw-scene (15)
   2.9, water reflection (17) 1.2, environment reflection (19) 1.0, and phase 26
   7.8 ms with no draws (probably the frame-limit or present wait; check).
+- FusionFix's "improved cascaded shadows performance" (`shadows.ixx`, checked
+  2026-11-29) is GPU work on the PC renderer: its cascades were drawn at twice
+  the tile size and copied down into the atlas, and FusionFix draws them
+  straight into the atlas tiles, depth only. Nothing for the CPU here: our
+  shadow cost is the capture of ~800 draws (the native draw path's shadow
+  slice), and our shadow pass is already depth only. It also sets the cascade
+  split distances to 10 / 30 / 85 / 256 m for quality, not speed.
+- [ ] **Far cascade draw count** (idea from the above). Count the shadow
+  pass's draws per cascade (~9 shadow lists a frame). If the farthest cascade
+  holds most of them, a shorter far split is a CPU option to test. Not the
+  shadow range cvar: below 1.0 it shrinks the shadow volume and shadows sink.
 - [ ] **Game-side shadow DC filtering** (~2.5 ms of game code per frame for
   shadows, measured; only useful with shadows Off or if a stale-matrix fix is
   found). Needs the `gta4-dl-census:` lines from a Debug Log run with
