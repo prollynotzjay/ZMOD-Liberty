@@ -794,6 +794,12 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_native_capture_declared_streams"},
                     new String[] {"Default", "Off", "On"},
                     new String[] {"false", "true"}),
+            new GraphicsSetting("Shadow batch reuse",
+                    "Shadows: capture a drawable's first mesh in full and reuse it for the "
+                    "drawable's other meshes (same matrices and state). Less CPU time",
+                    new String[] {"gta4_native_shadow_batch_reuse"},
+                    new String[] {"Default", "Off", "On"},
+                    new String[] {"false", "true"}),
             new GraphicsSetting("Mesh checks",
                     "How often a mesh's copy is compared with the game's memory, in case the game "
                             + "changed it without saying so. Every 4th frame (default) saves CPU "
@@ -959,6 +965,7 @@ public class LauncherActivity extends Activity {
             case "Native draw path":
             case "Capture declared streams":
             case "Mesh checks":
+            case "Shadow batch reuse":
             case "Reuse pipeline state":
                 return 1;
             default:

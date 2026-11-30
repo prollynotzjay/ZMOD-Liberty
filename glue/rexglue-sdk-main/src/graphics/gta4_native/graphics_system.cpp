@@ -307,6 +307,11 @@ REXCVAR_DEFINE_UINT32(gta4_native_buffer_validation_interval, 4, "GTA IV/Graphic
                       "most once every N frames (1 = every frame). Lock/unlock still marks a "
                       "buffer dirty at once; this only spaces out the check for writes without one")
     .range(1, 8);
+REXCVAR_DEFINE_BOOL(gta4_native_shadow_batch_reuse, true, "GTA IV/Graphics/Native Renderer",
+                    "Native draw path mode 5: capture a shadow batch's first mesh in full and "
+                    "copy it for the drawable's other meshes, swapping only their vertex and "
+                    "index buffers (same matrices, shaders, state and vertex layout), instead "
+                    "of capturing every mesh and its vertex input commands");
 REXCVAR_DEFINE_BOOL(gta4_native_capture_timing, false, "GTA IV/Diagnostics",
                     "Log every 10 s where the title commands' capture time goes (lock, copy, "
                     "texture protection, queueing), per draw and for the other commands");
@@ -4383,6 +4388,10 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   }
   if (tv_envelope) native_command.tv_trace = std::make_shared<TvTraceContext>(tv_context);
   if (fire_envelope) native_command.fire_trace = std::make_shared<FireTraceContext>(fire_context);
+  if (producer_batch_capture_ && native_command.type == CommandType::kDrawIndexedPrimitive &&
+      native_command.pending_state.empty() && producer_pending_state_.empty()) {
+    producer_batch_template_ = std::make_shared<NativeCommand>(native_command);
+  }
 
   CommandHeader title_header{};
   std::memcpy(&title_header, title_command, sizeof(title_header));
@@ -4525,13 +4534,16 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
           "gta4-native-capture-timing: draws/s={:.0f} others/s={:.0f} coalesced/s={:.0f} "
           "ms/s: draws={:.1f} others={:.1f} lock-wait={:.1f} | us/draw: total={:.2f} "
           "validate={:.2f} temporal={:.2f} protection={:.2f} publish={:.2f} (publishes/s={:.0f}) | "
+          "shadow batch meshes/s={:.0f} reused={:.0f}% | "
           "validate: constants={:.2f} fixed+targets={:.2f} buffers={:.2f} textures={:.2f} "
           "buffer-captures/draw={:.2f} textured={:.0f}% | protection: collect={:.2f} queue={:.2f}",
           double(t.draws) / seconds, double(t.others) / seconds, double(t.coalesced) / seconds,
           double(t.draw_total) * ms, double(t.other_total) * ms, double(t.lock_wait) * ms,
           double(t.draw_total) * us, double(t.validate) * us, double(t.temporal) * us,
           double(t.protection_collect + t.protection) * us, double(t.publish) * us,
-          double(t.publishes) / seconds, double(t.constants) * us, double(t.fixed_and_targets) * us,
+          double(t.publishes) / seconds, double(t.batch_draws) / seconds,
+          t.batch_draws ? 100.0 * double(t.batch_clones) / double(t.batch_draws) : 0.0,
+          double(t.constants) * us, double(t.fixed_and_targets) * us,
           double(t.buffers) * us, double(t.textures) * us,
           double(t.buffer_captures) / double(t.draws), 100.0 * double(t.textured_draws) / double(t.draws),
           double(t.protection_collect) * us, double(t.protection) * us);
@@ -4550,8 +4562,43 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   const uint32_t count = std::min(batch.entry_count, kShadowBatchCapacity);
   bool accepted = true;
   uint32_t previous_stride = UINT32_MAX;
+  const bool batch_reuse = REXCVAR_GET(gta4_native_shadow_batch_reuse) &&
+                           REXCVAR_GET(gta4_native_stage_draw_commands);
+  producer_batch_template_.reset();
+  if (capture_timing) producer_capture_timing_.batch_draws += count;
   for (uint32_t index = 0; index < count; ++index) {
     const ShadowBatchEntry& entry = batch.entries[index];
+    // Batch reuse: a later mesh with the first mesh's vertex layout is the
+    // first mesh's captured draw with its own buffers (and draw words). Only
+    // while the staging batch has room: a full one is published by process().
+    if (index > 0 && batch_reuse && producer_batch_template_ &&
+        entry.declaration == batch.entries[0].declaration &&
+        entry.stride == batch.entries[0].stride && staged_draw_commands_.size() + 1 < 32 &&
+        producer_pending_state_.empty()) {
+      auto vertex_buffer = CaptureBufferResource(entry.vertex_buffer);
+      auto index_buffer = CaptureBufferResource(entry.index_buffer);
+      if (vertex_buffer && index_buffer) {
+        DrawIndexedPrimitiveCommand draw{};
+        std::memcpy(&draw, producer_batch_template_->bytes.data(),
+                    std::min(sizeof(draw), producer_batch_template_->bytes.size()));
+        draw.primitive_type = entry.primitive_type;
+        draw.index_count = entry.index_count;
+        draw.draw_id = batch.draw_id + index;
+        auto owner = native_command_pool_.Make();
+        NativeCommand& clone = *owner;
+        clone = *producer_batch_template_;
+        clone.bytes.resize(sizeof(draw));
+        std::memcpy(clone.bytes.data(), &draw, sizeof(draw));
+        clone.vertex_buffers[0] = std::move(vertex_buffer);
+        clone.index_buffer = std::move(index_buffer);
+        CollectTextureProtection(clone);
+        QueueTextureProtection(clone, true);
+        staged_draw_commands_.push_back(std::move(owner));
+        previous_stride = entry.stride;
+        if (capture_timing) ++producer_capture_timing_.batch_clones;
+        continue;
+      }
+    }
     const auto state = producer_device_shader_states_.find(batch.device);
     const bool new_declaration = state == producer_device_shader_states_.end() ||
                                  state->second.vertex_declaration != entry.declaration;
@@ -4593,7 +4640,9 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     if (new_declaration || entry.stride != previous_stride) draw.dirty_state.words[2] |= 0x00080000;
     previous_stride = entry.stride;
     producer_explicit_input_ = {true, entry.vertex_buffer, entry.index_buffer};
+    producer_batch_capture_ = index == 0 && batch_reuse;
     accepted &= process(&draw, sizeof(draw));
+    producer_batch_capture_ = false;
     producer_explicit_input_ = {};
   }
   return accepted;

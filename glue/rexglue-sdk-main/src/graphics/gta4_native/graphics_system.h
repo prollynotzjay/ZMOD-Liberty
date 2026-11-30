@@ -2069,8 +2069,15 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     // Inside validate (ValidateAndCopyCommand) and protection, per draw.
     uint64_t constants = 0, fixed_and_targets = 0, buffers = 0, textures = 0;
     uint64_t buffer_captures = 0, textured_draws = 0, protection_collect = 0;
+    // Mode 5 batch draws copied from the batch's first captured draw.
+    uint64_t batch_clones = 0, batch_draws = 0;
   };
   ProducerCaptureTiming producer_capture_timing_;  // command_capture_mutex_
+  // Mode 5 batch reuse (gta4_native_shadow_batch_reuse): the batch's first
+  // draw as captured, copied for the batch's other meshes with only their
+  // vertex and index buffers swapped (command_capture_mutex_).
+  bool producer_batch_capture_ = false;
+  std::shared_ptr<NativeCommand> producer_batch_template_;
   // Replay census (gta4_native_capture_timing, every 8th frame): for each
   // indexed draw, keyed by its index buffer, range, base vertex and its
   // ordinal among equal keys in the frame, what changed since that draw was
