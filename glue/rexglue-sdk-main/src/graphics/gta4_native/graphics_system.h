@@ -2273,6 +2273,9 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   void ApplyFpsGuardLevel(uint32_t level);
   uint32_t fps_guard_level_ = 0;
   uint32_t fps_guard_applied_level_ = UINT32_MAX;
+  // The user's reflection intervals, read before the guard first writes them:
+  // the guard only ever renders reflections less often than these.
+  uint32_t fps_guard_user_water_ = UINT32_MAX, fps_guard_user_environment_ = UINT32_MAX;
   uint64_t fps_guard_changed_tick_ = 0;
   uint64_t fps_guard_slow_since_tick_ = 0;
   uint64_t fps_guard_fast_since_tick_ = 0;

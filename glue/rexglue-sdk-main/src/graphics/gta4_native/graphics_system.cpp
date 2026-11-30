@@ -8644,12 +8644,26 @@ void Gta4NativeGraphicsSystem::ApplyFpsGuardLevel(uint32_t level) {
       {"1", "2", "1.0"},
   };
   const Step& step = kSteps[std::min<uint32_t>(level, 3)];
-  rex::cvar::SetFlagByName("gta4_native_water_reflection_interval", step.water);
-  rex::cvar::SetFlagByName("gta4_native_environment_reflection_interval", step.environment);
+  // Its level 0 used to write "1" over the user's intervals at start, so a
+  // reflection set to off (0) or every Nth frame was rendered every frame.
+  if (fps_guard_user_water_ == UINT32_MAX) {
+    fps_guard_user_water_ = REXCVAR_GET(gta4_native_water_reflection_interval);
+    fps_guard_user_environment_ = REXCVAR_GET(gta4_native_environment_reflection_interval);
+  }
+  const auto combine = [](uint32_t user, const char* guard) {
+    if (user == 0) return std::string("0");  // off stays off
+    return std::to_string(std::max<uint32_t>(user, uint32_t(std::strtoul(guard, nullptr, 10))));
+  };
+  const std::string water = combine(fps_guard_user_water_, step.water);
+  const std::string environment = combine(fps_guard_user_environment_, step.environment);
+  rex::cvar::SetFlagByName("gta4_native_water_reflection_interval", water);
+  rex::cvar::SetFlagByName("gta4_native_environment_reflection_interval", environment);
   rex::cvar::SetFlagByName("gta4_shadow_distance_guard_factor", step.shadows);
   fps_guard_applied_level_ = level;
 #if REX_PLATFORM_ANDROID
-  __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "fps-guard: level %u", level);
+  __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
+                      "fps-guard: level %u water-interval=%s environment-interval=%s", level,
+                      water.c_str(), environment.c_str());
 #endif
 }
 
