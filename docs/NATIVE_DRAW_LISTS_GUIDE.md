@@ -403,3 +403,26 @@ the frame rate falls.
 2. If the update thread turns out above ~25 ms, 40 FPS isn't reachable; stop
    after step 3 (holds 30 hot, better 1% lows, less heat).
 3. If the recorder is the limit after step 3, do step 5.1 before 5.2.
+
+## 6. Findings while building (2026-11-30)
+
+- **The capture reads the Xbox device's registers.** A captured draw is the
+  device's constant bank, fetch constants and render-state registers in guest
+  memory (written by the game's D3D code), read back as deltas by
+  `ValidateAndCopyCommand` from the draw's dirty words. So a native material
+  path has two halves: (a) the RAGE and D3D layers done natively (Rust ports),
+  writing the same registers and dirty words, and (b) a capture path for draws
+  whose writes are already known, so it needn't scan for them.
+- **There are already three stages.** Producer (the game's render thread:
+  capture), render worker (applies constant deltas to a canonical bank,
+  snapshots the pipeline, writes the constant ring, hashes), recorder
+  (Vulkan). Step 5's parallel recording splits the third stage; the worker
+  stage already runs on its own core.
+- **Step 3a (6ffcb46):** a shadow drawable's meshes with the first mesh's
+  layout ride on its captured draw as extras (own stream 0, index buffer,
+  primitive, count); the recorder draws them with the leader's state. Shadow
+  drawables average 2.6 meshes (32,000 meshes in 12,200 drawables a second),
+  so this skips the capture for ~1.6 meshes per drawable: ~20,000 captures a
+  second, **~3.5 ms per frame hot (~2.5 cool)**, not the full 7 ms. The rest
+  needs step 3b: batching across drawables, each with its own c0-c15, which
+  the render worker must apply per extra.
