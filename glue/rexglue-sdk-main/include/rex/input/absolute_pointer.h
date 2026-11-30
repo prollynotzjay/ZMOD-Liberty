@@ -18,6 +18,12 @@ using TouchGamepadProvider = bool (*)(uint32_t user_index, X_INPUT_GAMEPAD* stat
 void SetTouchGamepadProvider(TouchGamepadProvider provider) noexcept;
 bool ReadTouchGamepad(uint32_t user_index, X_INPUT_GAMEPAD* state) noexcept;
 void SetTouchInputActiveCallback(std::function<bool()> callback);
+// Last-stage filter over the merged controller state the title reads (after
+// physical drivers and virtual pads): title-side features may watch or
+// reserve buttons and override triggers. nullptr removes it.
+using GamepadFilter = void (*)(uint32_t user_index, X_INPUT_GAMEPAD* state) noexcept;
+void SetGamepadFilter(GamepadFilter filter) noexcept;
+void ApplyGamepadFilter(uint32_t user_index, X_INPUT_GAMEPAD* state) noexcept;
 
 enum class AbsolutePointerPhase : uint8_t {
   kDown,

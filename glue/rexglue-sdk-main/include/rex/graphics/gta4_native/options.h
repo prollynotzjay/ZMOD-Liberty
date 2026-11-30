@@ -17,3 +17,6 @@ REXCVAR_DECLARE(std::string, gta4_native_light_overrides);
 REXCVAR_DECLARE(bool, gta4_native_host_sun_shafts);
 REXCVAR_DECLARE(bool, gta4_native_host_fog);
 REXCVAR_DECLARE(uint32_t, gta4_native_frames_in_flight);
+REXCVAR_DECLARE(uint32_t, gta4_native_water_reflection_interval);
+REXCVAR_DECLARE(uint32_t, gta4_native_environment_reflection_interval);
+REXCVAR_DECLARE(bool, gta4_reflection_cpu_skip);

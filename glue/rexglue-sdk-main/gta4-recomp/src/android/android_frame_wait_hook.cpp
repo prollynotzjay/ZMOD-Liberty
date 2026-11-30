@@ -16,6 +16,7 @@
 
 #include "android/android_frame_stats.h"
 #include "android/android_performance_hint.h"
+#include "android/android_title_profiler.h"
 
 #include <atomic>
 
@@ -55,6 +56,7 @@ extern "C" void sub_82A46D70(PPCContext& ctx, uint8_t* base) {
       last_submitted = submitted;
       ++submitted_count;
       gta4::android::NoteTitleFrame();
+      gta4::android::TitleProfilerFrame();
       gta4::android::RecordTitleFrame();
     }
     timespec now{};

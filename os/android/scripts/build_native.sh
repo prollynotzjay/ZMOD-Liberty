@@ -25,10 +25,13 @@ python "$APP_DIR/scripts/materialize_symlinks.py"
 #   armv9                 The Cortex-A720/A725 instruction set (ARMv9.2). Faster
 #                         on the Dimensity 8400 and newer, but the APK crashes
 #                         on phones with older cores (e.g. Cortex-A78, A77).
+#   a715                  The Cortex-A715/A510 instruction set (ARMv9.0): the
+#                         Dimensity 8300/9200 class. Runs on those and newer.
 case "${LIBERTY_CPU:-compatible}" in
   armv9) CPU_TARGET="-mcpu=cortex-a720" ;;
+  a715) CPU_TARGET="-mcpu=cortex-a715" ;;
   compatible) CPU_TARGET="-march=armv8.2-a -mtune=cortex-a720" ;;
-  *) echo "unknown LIBERTY_CPU '$LIBERTY_CPU' (use compatible or armv9)"; exit 1 ;;
+  *) echo "unknown LIBERTY_CPU '$LIBERTY_CPU' (use compatible, armv9 or a715)"; exit 1 ;;
 esac
 CPU_FLAGS="$CPU_TARGET -fno-emulated-tls"
 echo "== CPU target: ${LIBERTY_CPU:-compatible} ($CPU_FLAGS)"
@@ -71,11 +74,21 @@ case "${LIBERTY_PGO:-off}" in
   *) echo "unknown LIBERTY_PGO '$LIBERTY_PGO' (use off, generate or use)"; exit 1 ;;
 esac
 echo "== PGO: ${LIBERTY_PGO:-off}${PGO_VALUE:+ ($PGO_VALUE)}"
+# ccache, when installed (the CI installs it): compiled objects are reused by
+# content, so a fresh checkout (new timestamps everywhere) recompiles only what
+# really changed. LIBERTY_CCACHE=0 turns it off.
+LAUNCHER=""
+if [ "${LIBERTY_CCACHE:-1}" = "1" ] && command -v ccache >/dev/null 2>&1; then
+  LAUNCHER="$(cygpath -m "$(command -v ccache)" 2>/dev/null || command -v ccache)"
+  ccache --zero-stats >/dev/null 2>&1 || true
+fi
+echo "== compiler launcher: ${LAUNCHER:-none}"
 # Reconfigure whenever the flags differ from the cached configuration, so a
 # new CPU target really recompiles everything instead of reusing old objects.
 if [ ! -f "$BUILD_DIR/build.ninja" ] || \
    ! grep -qxF -- "CMAKE_CXX_FLAGS:STRING=$CPU_FLAGS" "$BUILD_DIR/CMakeCache.txt" || \
-   ! grep -qxF -- "LIBERTY_ANDROID_PGO:STRING=$PGO_VALUE" "$BUILD_DIR/CMakeCache.txt"; then
+   ! grep -qxF -- "LIBERTY_ANDROID_PGO:STRING=$PGO_VALUE" "$BUILD_DIR/CMakeCache.txt" || \
+   ! grep -qxF -- "CMAKE_CXX_COMPILER_LAUNCHER:STRING=$LAUNCHER" "$BUILD_DIR/CMakeCache.txt"; then
   echo "== configuring $BUILD_TYPE in $BUILD_DIR"
   cmake -S "$REPO" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_C_FLAGS="$CPU_FLAGS" \
@@ -89,6 +102,8 @@ if [ ! -f "$BUILD_DIR/build.ninja" ] || \
     -DLIBERTY_RECOMP_ANDROID_RUNTIME_ASSETS=ON \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DLIBERTY_ANDROID_PGO="$PGO_VALUE" \
+    -DCMAKE_C_COMPILER_LAUNCHER:STRING="$LAUNCHER" \
+    -DCMAKE_CXX_COMPILER_LAUNCHER:STRING="$LAUNCHER" \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DREXGLUE_ENABLE_TRACY=OFF \
     -DGTA4_NATIVE_SPIRV_VAL="$(cygpath -m "$ANDROID_NDK/shader-tools/windows-x86_64/spirv-val.exe")" \
@@ -137,6 +152,18 @@ for so in "$BUILD_DIR"/glue/gta4-recomp/libmain.so \
   fi
 done
 cp "$NDK_SYSROOT_LIB/libc++_shared.so" "$JNILIBS/"
+# A stripped APK still profiles with simpleperf, but shows bare addresses.
+# Address-sorted symbol lists of the unstripped libraries (stripping does not
+# move code) map those addresses back to function names: out/symbols, uploaded
+# by the GitHub workflow next to the APK.
+if [ "${STRIP:-0}" = "1" ]; then
+  SYMBOLS_DIR="$REPO/out/symbols"
+  rm -rf "$SYMBOLS_DIR" && mkdir -p "$SYMBOLS_DIR"
+  for so in "$BUILD_DIR"/glue/gta4-recomp/libmain.so "$REX_OUT_DIR"/librexruntime.so             "$REX_OUT_DIR"/librexgpu-*.so; do
+    [ -f "$so" ] || continue
+    "$NDK_BIN/llvm-nm" --defined-only --numeric-sort --demangle "$so"       > "$SYMBOLS_DIR/$(basename "$so").syms" || echo "!! symbol list failed for $so"
+  done
+fi
 
 echo "== checks"
 # A hook added after the hooked list was taken must not be bypassed.

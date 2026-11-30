@@ -30,6 +30,7 @@ namespace rex::input {
 namespace {
 
 std::atomic<TouchGamepadProvider> g_touch_gamepad_provider{nullptr};
+std::atomic<GamepadFilter> g_gamepad_filter{nullptr};
 std::mutex g_capture_mutex;
 std::function<bool()> g_input_active;
 std::atomic<bool> g_host_input_allowed{true};
@@ -758,6 +759,15 @@ void SetTouchInputActiveCallback(std::function<bool()> callback) {
 
 void SetTouchGamepadProvider(TouchGamepadProvider provider) noexcept {
   g_touch_gamepad_provider.store(provider, std::memory_order_release);
+}
+
+void SetGamepadFilter(GamepadFilter filter) noexcept {
+  g_gamepad_filter.store(filter, std::memory_order_release);
+}
+
+void ApplyGamepadFilter(uint32_t user_index, X_INPUT_GAMEPAD* state) noexcept {
+  const auto filter = g_gamepad_filter.load(std::memory_order_acquire);
+  if (filter && state) filter(user_index, state);
 }
 
 bool ReadTouchGamepad(uint32_t user_index, X_INPUT_GAMEPAD* state) noexcept {

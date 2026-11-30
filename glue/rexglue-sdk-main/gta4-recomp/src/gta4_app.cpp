@@ -153,9 +153,14 @@ REXCVAR_DEFINE_UINT32(gta4_shadow_map_base_size, REX_PLATFORM_ANDROID ? 256 : 51
 REXCVAR_DEFINE_DOUBLE(gta4_shadow_distance_guard_factor, 1.0, "GTA IV/Graphics/Shadows",
                       "Multiplier on the shadow distance owned by the 30 FPS guard")
     .range(0.1, 1.0);
-REXCVAR_DEFINE_DOUBLE(gta4_shadow_distance_scale, 2.0, "GTA IV/Graphics/Shadows",
-                      "Multiplier applied to GTA IV's directional shadow range")
-    .range(0.1, 4.0)
+// Fixed at 1.0 (upstream 29d7a155c). Larger values move the sun's shadow camera
+// beyond the 256 m that the retail shadow receivers (e.g. deferred_lighting
+// ps0) hard-code in their fade, which fades every sun shadow out; smaller ones
+// shrink the shadow volume so vehicle and ped shadows sink (docs/android).
+REXCVAR_DEFINE_DOUBLE(gta4_shadow_distance_scale, 1.0, "GTA IV/Graphics/Shadows",
+                      "Multiplier applied to GTA IV's directional shadow range "
+                      "(fixed at 1.0: other values break sun shadows)")
+    .range(1.0, 1.0)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_reflection_resolution, REX_PLATFORM_ANDROID ? "original" : "1080p",
                       "GTA IV/Graphics/Reflections",

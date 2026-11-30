@@ -960,6 +960,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_FEATURE(fillModeNonSolid)
     XE_UI_VULKAN_FEATURE(samplerAnisotropy)
     XE_UI_VULKAN_FEATURE(shaderClipDistance)
+    // ASTC LDR: lets the gta4-native renderer store DXT1 textures as ASTC 4x4
+    // on GPUs without BC support (Mali). Enabling it alone changes nothing.
+    XE_UI_VULKAN_FEATURE(textureCompressionASTC_LDR)
   }
 
   if (with_native_shader_support) {

@@ -35,6 +35,8 @@ access"):
 
 - `libmain-<number>.profraw` (the game)
 - `rexgpu-<number>.profraw` (the renderer)
+- `rexruntime-<number>.profraw` (the runtime: kernel, threads, audio, files; recording
+  builds from 2026-11-28 on)
 
 Each game session makes a new pair. Keep all of them; more sessions give a
 better profile. Zip them (GitHub's web upload takes files up to 25 MB, and the

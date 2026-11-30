@@ -9,9 +9,22 @@
 // remaining cores. Threads are re-ranked continuously, so roles that move
 // between threads (loading, cutscenes) follow.
 //
-// Audio threads (ours at nice -16, AAudio's realtime callback) are never
+// Audio threads (named audio threads, AAudio's realtime callback) are never
 // confined: on the leftover cores they compete with streaming and loading,
 // and the little cores alone cannot decode XMA through a load spike.
+//
+// gta4_frame_thread_group (the rework, docs/TODO.md "Thread pinning rework"):
+// the N busiest threads (the game render thread, the recorder, the render
+// worker, the game's main thread, ...) share the big cores as a group: every
+// core faster than the slowest cluster (Dimensity 8300: cores 4-7, the A715s),
+// never one core alone. A lone prime core is the worst placement: Android
+// parks it when idle and a thread allowed only there waits for it (the Dark
+// Souls II recomp measured 50-65 ms stalls). Every other thread, audio
+// included, keeps every core. Checked once a second: the group follows the
+// busiest threads, and a grouped thread whose mask Android reset (moving the
+// app between cpusets resets every thread to all cores) is pinned again and
+// counted (thread-pinning: ... resets=). When on, it replaces
+// gta4_thread_pinning.
 #include <dirent.h>
 #include <sched.h>
 #include <sys/syscall.h>
@@ -22,6 +35,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -34,6 +49,10 @@ REXCVAR_DEFINE_UINT32(gta4_thread_pinning, 0, "GTA IV/Performance",
                       "Give the N busiest threads a big core each and keep the others off them "
                       "(0 = leave scheduling to Android)")
     .range(0, 4);
+REXCVAR_DEFINE_UINT32(gta4_frame_thread_group, 0, "GTA IV/Performance",
+                      "Keep the N busiest threads on the big cores as a group, re-pinned every "
+                      "second (0 = off; replaces gta4_thread_pinning when on)")
+    .range(0, 6);
 
 namespace {
 
@@ -67,7 +86,20 @@ ThreadStat ReadThreadStat(pid_t tid) {
       if (field == 41) policy = std::strtol(c + 1, nullptr, 10);
     }
   }
-  return {utime + stime, nice <= -16 ||policy == 1 || policy == 2};
+  // Audio by name, as the CPU boost session does (android_performance_hint.cpp):
+  // the guest's own threads (XThread...) can run at nice -16 too, and a
+  // priority rule took the game render thread for an audio thread, so the
+  // frame-thread group never held it (run 23: only the render worker,
+  // recorder and streaming threads were grouped). Realtime threads (AAudio's
+  // callback) stay audio.
+  const char* name_begin = std::strchr(buffer, '(');
+  const std::string_view name =
+      name_begin && name_begin < p ? std::string_view(name_begin + 1, size_t(p - name_begin - 1))
+                                   : std::string_view();
+  const bool audio_name = name.rfind("Audio Worker", 0) == 0 || name.rfind("XMA Decoder", 0) == 0 ||
+                          name.rfind("SDLAudioPump", 0) == 0 || name.rfind("AudioTrack", 0) == 0;
+  (void)nice;
+  return {utime + stime, audio_name || policy == 1 || policy == 2};
 }
 
 std::vector<int> CoresByMaxFrequency() {
@@ -94,21 +126,136 @@ void SetAffinity(pid_t tid, const cpu_set_t& set) {
   syscall(__NR_sched_setaffinity, tid, sizeof(set), &set);
 }
 
+bool GetAffinity(pid_t tid, cpu_set_t& set) {
+  CPU_ZERO(&set);
+  return syscall(__NR_sched_getaffinity, tid, sizeof(set), &set) > 0;
+}
+
+long MaxFrequency(int cpu) {
+  char path[96];
+  std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+  long frequency = 0;
+  if (FILE* file = std::fopen(path, "r")) {
+    if (std::fscanf(file, "%ld", &frequency) != 1) frequency = 0;
+    std::fclose(file);
+  }
+  return frequency;
+}
+
+std::string ThreadName(pid_t tid) {
+  char path[64];
+  std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+  char name[32] = {};
+  if (FILE* file = std::fopen(path, "r")) {
+    if (std::fgets(name, sizeof(name), file)) name[std::strcspn(name, "\n")] = 0;
+    std::fclose(file);
+  }
+  return name[0] ? std::string(name) : std::string("?");
+}
+
+// gta4_frame_thread_group: the N busiest non-audio threads on the big cores.
+class FrameThreadGroup {
+ public:
+  explicit FrameThreadGroup(const std::vector<int>& cores) {
+    CPU_ZERO(&all_);
+    CPU_ZERO(&big_);
+    long slowest = 0;
+    for (int cpu : cores) {
+      CPU_SET(cpu, &all_);
+      const long frequency = MaxFrequency(cpu);
+      if (frequency > 0 && (!slowest || frequency < slowest)) slowest = frequency;
+    }
+    for (int cpu : cores) {
+      if (MaxFrequency(cpu) > slowest) {
+        CPU_SET(cpu, &big_);
+        ++big_count_;
+      }
+    }
+    usable_ = big_count_ >= 2 && big_count_ < int(cores.size());
+  }
+
+  // usage: (CPU ticks over the last second, tid), busiest first.
+  void Apply(uint32_t size, const std::vector<std::pair<uint64_t, pid_t>>& usage) {
+    if (!usable_) {
+      if (size && !warned_) {
+        warned_ = true;
+        __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
+                            "thread-pinning: group off, no separate big cores (%d)", big_count_);
+      }
+      return;
+    }
+    std::vector<pid_t> group;
+    // At least 10 ticks (10% of a core) in the last second.
+    for (const auto& entry : usage) {
+      if (group.size() >= size || entry.first < 10) break;
+      group.push_back(entry.second);
+    }
+    for (pid_t tid : members_) {
+      if (std::find(group.begin(), group.end(), tid) == group.end()) SetAffinity(tid, all_);
+    }
+    for (pid_t tid : group) {
+      cpu_set_t current;
+      const bool member = std::find(members_.begin(), members_.end(), tid) != members_.end();
+      if (GetAffinity(tid, current) && CPU_EQUAL(&current, &big_)) continue;
+      if (member) ++resets_;  // Android put it back on every core
+      SetAffinity(tid, big_);
+    }
+    std::vector<pid_t> sorted = group;
+    std::sort(sorted.begin(), sorted.end());
+    if (sorted != logged_group_) {
+      logged_group_ = sorted;
+      std::string names;
+      for (pid_t tid : group) names += " " + ThreadName(tid) + ":" + std::to_string(tid);
+      __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
+                          "thread-pinning: group of %zu on %d big cores, resets=%llu:%s",
+                          group.size(), big_count_, (unsigned long long)resets_, names.c_str());
+    }
+    members_ = std::move(group);
+  }
+
+  // Back to every core (the setting was turned off).
+  void Release() {
+    for (pid_t tid : members_) SetAffinity(tid, all_);
+    if (!members_.empty()) {
+      __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
+                          "thread-pinning: group released, resets=%llu",
+                          (unsigned long long)resets_);
+    }
+    members_.clear();
+    logged_group_.clear();
+  }
+
+ private:
+  cpu_set_t all_, big_;
+  int big_count_ = 0;
+  bool usable_ = false, warned_ = false;
+  uint64_t resets_ = 0;
+  std::vector<pid_t> members_, logged_group_;
+};
+
 void PinningLoop() {
   const std::vector<int> cores = CoresByMaxFrequency();
   if (cores.size() < 6) return;
+  const pid_t self = pid_t(syscall(__NR_gettid));
+  FrameThreadGroup frame_group(cores);
+  uint32_t group_applied = 0;
   std::unordered_map<pid_t, uint64_t> previous;
   uint32_t applied = 0;
-  for (;;) {
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-    const uint32_t pinned = std::min<uint32_t>(REXCVAR_GET(gta4_thread_pinning), 4);
+  for (uint64_t tick = 1;; ++tick) {
+    // Once a second for the group (so a reset mask is fixed quickly); the
+    // older per-core pinning keeps its two-second period.
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    const uint32_t group_size = std::min<uint32_t>(REXCVAR_GET(gta4_frame_thread_group), 6);
+    if (!group_size && !group_applied && tick % 2 != 0) continue;
+    const uint32_t pinned =
+        group_size ? 0 : std::min<uint32_t>(REXCVAR_GET(gta4_thread_pinning), 4);
     std::vector<std::pair<uint64_t, pid_t>> usage;
     std::vector<pid_t> audio;
     std::unordered_map<pid_t, uint64_t> current;
     if (DIR* directory = opendir("/proc/self/task")) {
       while (dirent* entry = readdir(directory)) {
         const pid_t tid = pid_t(std::atoi(entry->d_name));
-        if (tid <= 0) continue;
+        if (tid <= 0 || tid == self) continue;
         const ThreadStat stat = ReadThreadStat(tid);
         const uint64_t ticks = stat.ticks;
         current[tid] = ticks;
@@ -123,8 +270,24 @@ void PinningLoop() {
       closedir(directory);
     }
     previous.swap(current);
-    if (!pinned && !applied) continue;
     std::sort(usage.rbegin(), usage.rend());
+    if (group_size) {
+      if (applied) {  // the per-core pinning was on: undo it first
+        cpu_set_t all;
+        CPU_ZERO(&all);
+        for (int cpu : cores) CPU_SET(cpu, &all);
+        for (const auto& entry : usage) SetAffinity(entry.second, all);
+        applied = 0;
+      }
+      frame_group.Apply(group_size, usage);
+      group_applied = group_size;
+      continue;
+    }
+    if (group_applied) {
+      frame_group.Release();
+      group_applied = 0;
+    }
+    if (!pinned && !applied) continue;
     cpu_set_t rest;
     CPU_ZERO(&rest);
     for (size_t i = pinned; i < cores.size(); ++i) CPU_SET(cores[i], &rest);

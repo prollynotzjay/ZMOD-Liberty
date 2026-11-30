@@ -22,6 +22,11 @@ set(GTA4_APP_SOURCES
     src/gta4_presentation_hooks.cpp
     src/gta4_aspect_hooks.cpp
     src/gta4_quicksave_hooks.cpp
+    src/gta4_quick_throw.cpp
+    src/gta4_aim_assist.cpp
+    src/gta4_health_regen.cpp
+    src/gta4_hold_sprint.cpp
+    src/gta4_gameplay_input.cpp
     src/gta4_input_hooks.cpp
     src/gta4_sony_feedback.cpp
     src/gta4_sony_event_hooks.cpp
@@ -35,6 +40,7 @@ set(GTA4_APP_SOURCES
     src/gta4_multiplayer_64_hooks.cpp
     src/gta4_online_hooks.cpp
     src/gta4_native_hooks.cpp
+    src/gta4_native_draw_path.cpp
     src/gta4_population_hooks.cpp
     src/gta4_hack_registry.cpp
     src/gta4_streaming_diagnostics.cpp
@@ -407,6 +413,7 @@ elseif(ANDROID)
         src/android/android_performance_hint.cpp
         src/android/android_stale_object_guard.cpp
         src/android/android_thread_pinning.cpp
+        src/android/android_title_profiler.cpp
         src/android/android_power.cpp)
     # The launcher's installer: the same source inspection and installation
     # code as the in-game installer dialog, without the rest of the title, so

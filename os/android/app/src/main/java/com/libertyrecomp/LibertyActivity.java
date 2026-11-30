@@ -1,9 +1,12 @@
 package com.libertyrecomp;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.IntentFilter;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.res.AssetManager;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.system.ErrnoException;
@@ -72,6 +75,7 @@ public class LibertyActivity extends SDLActivity {
     static final String EXTRA_DEBUG_LOG = "debug_log";
     /** Launcher "Performance test settings": no sun shadow map. */
     static final String EXTRA_SHADOWS_OFF = "perf_shadows_off";
+    static final String EXTRA_SHADOW_INTERVAL = "perf_shadow_interval";
     /** Launcher "Performance test settings": fixed 0.5 draw distance. */
     static final String EXTRA_HALF_DRAW_DISTANCE = "perf_half_draw_distance";
     /** Launcher "Performance test settings": GPU held at its highest clock. */
@@ -86,6 +90,23 @@ public class LibertyActivity extends SDLActivity {
     static final String EXTRA_WATER_REFLECTION_INTERVAL = "perf_water_reflection_interval";
     static final String EXTRA_OTHER_REFLECTION_INTERVAL = "perf_other_reflection_interval";
     private boolean mDebugLog;
+    private BroadcastReceiver mBatteryReceiver;
+
+    /** The overlay's temperature, in tenths of a degree C (android_perf_overlay.cpp). */
+    static native void nativeSetBatteryTemperature(int tenths);
+
+    // HyperOS denies apps /sys/class/power_supply/battery/temp; the battery
+    // broadcast needs no permission and carries the same reading.
+    private void sendBatteryTemperature(Intent battery) {
+        if (battery == null) return;
+        int tenths = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+        if (tenths == Integer.MIN_VALUE) return;
+        try {
+            nativeSetBatteryTemperature(tenths);
+        } catch (UnsatisfiedLinkError e) {
+            // The game library failed to load; SDL shows its own error.
+        }
+    }
     private File mDebugLogFile;
 
     @Override
@@ -94,6 +115,15 @@ public class LibertyActivity extends SDLActivity {
         super.onCreate(savedInstanceState);
         // A controller-driven game sends no touch events for minutes at a time.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        mBatteryReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent battery) {
+                sendBatteryTemperature(battery);
+            }
+        };
+        // Sticky: the call returns the last reading at once.
+        sendBatteryTemperature(registerReceiver(mBatteryReceiver,
+                new IntentFilter(Intent.ACTION_BATTERY_CHANGED)));
         // Steady clocks the device can hold, instead of peaks followed by
         // throttling (only where the device supports it).
         Intent intent = getIntent();
@@ -174,8 +204,15 @@ public class LibertyActivity extends SDLActivity {
         }
         report.append("result: ").append(problem == null ? "driver usable, starting the game"
                 : "cannot start: " + problem.replace('\n', ' ')).append('\n');
+        // Logged separately above, one line each ("launch argument: ..."), so
+        // only the file gets the full list here.
+        StringBuilder fileReport = new StringBuilder(report);
+        fileReport.append("arguments (").append(mArguments.length).append("):\n");
+        for (String argument : mArguments) {
+            fileReport.append("  ").append(argument).append('\n');
+        }
         try (OutputStream out = new FileOutputStream(new File(mDataRoot, LAUNCH_REPORT))) {
-            out.write(report.toString().getBytes(StandardCharsets.UTF_8));
+            out.write(fileReport.toString().getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             Log.w(TAG, "writing the launch report failed", e);
         }
@@ -211,6 +248,19 @@ public class LibertyActivity extends SDLActivity {
     }
 
     @Override
+    protected void onDestroy() {
+        if (mBatteryReceiver != null) {
+            try {
+                unregisterReceiver(mBatteryReceiver);
+            } catch (IllegalArgumentException e) {
+                // Not registered.
+            }
+            mBatteryReceiver = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
@@ -231,7 +281,10 @@ public class LibertyActivity extends SDLActivity {
         arguments.removeIf(a -> a.startsWith("--gta4_native_shadow_interval")
                 || a.startsWith("--gta4_native_water_reflection_interval")
                 || a.startsWith("--gta4_native_environment_reflection_interval"));
-        arguments.add("--gta4_native_shadow_interval=" + (shadowsOff ? 0 : 1));
+        // 1 every frame, 2-3 every Nth frame, 0 off.
+        int shadowInterval = shadowsOff ? 0
+                : Math.max(0, Math.min(intent.getIntExtra(EXTRA_SHADOW_INTERVAL, 1), 3));
+        arguments.add("--gta4_native_shadow_interval=" + shadowInterval);
         arguments.removeIf(a -> a.startsWith("--android_gpu_turbo"));
         arguments.add("--android_gpu_turbo=" + intent.getBooleanExtra(EXTRA_GPU_TURBO, false));
         // Only adds: safe mode can also come from args.txt (scripts/regress.sh --safe).
@@ -316,10 +369,62 @@ public class LibertyActivity extends SDLActivity {
         // and the whole process log is recorded into files/debug_logs/.
         applyPerformanceTestArguments(arguments);
         mDebugLog = getIntent() != null && getIntent().getBooleanExtra(EXTRA_DEBUG_LOG, false);
+        // Several --diagnostics_categories lines (args.txt, overlay) are merged
+        // into one: the runtime keeps only the last and would silently drop the
+        // others (e.g. "presenter" lost to a later "native-profiler" line).
+        java.util.LinkedHashSet<String> categories = new java.util.LinkedHashSet<>();
+        for (String argument : arguments) {
+            for (String prefix : new String[] {"--diagnostics_categories=",
+                                               "--diagnostics-categories="}) {
+                if (argument.startsWith(prefix)) {
+                    for (String category : argument.substring(prefix.length()).split(",")) {
+                        if (!category.trim().isEmpty()) {
+                            categories.add(category.trim().toLowerCase(java.util.Locale.ROOT));
+                        }
+                    }
+                }
+            }
+        }
+        final String keptCategories =
+                categories.contains("all") ? "all" : String.join(",", categories);
+        if (!mDebugLog && !categories.isEmpty()) {
+            arguments.removeIf(a -> a.startsWith("--diagnostics_categories=")
+                    || a.startsWith("--diagnostics-categories="));
+            arguments.add("--diagnostics_categories=" + keptCategories);
+        }
         if (mDebugLog) {
+            // Keep the categories args.txt asked for (native-profiler, for one)
+            // and add logging, instead of dropping them: a profile capture and
+            // a debug log can then run together.
             arguments.removeIf(a -> a.startsWith("--diagnostics") || a.startsWith("--log_level"));
-            diagnosticsSet = false;
             arguments.add("--log_level=info");
+            arguments.add("--diagnostics=true");
+            if (keptCategories.equalsIgnoreCase("all")) {
+                arguments.add("--diagnostics_categories=all");
+            } else if (keptCategories.isEmpty()) {
+                arguments.add("--diagnostics_categories=logging");
+            } else {
+                boolean hasLogging = false;
+                for (String category : keptCategories.split(",")) {
+                    if (category.trim().equalsIgnoreCase("logging")) hasLogging = true;
+                }
+                arguments.add("--diagnostics_categories="
+                        + (hasLogging ? keptCategories : "logging," + keptCategories));
+            }
+            diagnosticsSet = true;
+            // The long-frame report (and the timing it needs) is off in normal
+            // play; a debug log is for diagnosing, so it is always on here.
+            arguments.removeIf(a -> a.startsWith("--gta4_long_frame_report_ms="));
+            arguments.add("--gta4_long_frame_report_ms=70");
+            // Per-phase draw-list time and DC classes (shadow pass research).
+            arguments.removeIf(a -> a.startsWith("--gta4_draw_list_census="));
+            arguments.add("--gta4_draw_list_census=true");
+            // What the game's main loop thread does in its slow frames.
+            arguments.removeIf(a -> a.startsWith("--gta4_title_profiler="));
+            arguments.add("--gta4_title_profiler=true");
+            // Where each title command's capture time goes.
+            arguments.removeIf(a -> a.startsWith("--gta4_native_capture_timing="));
+            arguments.add("--gta4_native_capture_timing=true");
             mDebugLogFile = DebugLog.start(dataRoot);
         }
         if (!diagnosticsSet) {
@@ -363,6 +468,12 @@ public class LibertyActivity extends SDLActivity {
         }
         Log.i(TAG, "data=" + dataRoot + " resources=" + resources
                 + " args=" + mArguments.length + " driver=" + mDriverMode);
+        // The final settings the game starts with (args.txt, then the launcher's
+        // graphics.txt / overlay.txt choices, duplicates removed), one per line so
+        // a debug log shows exact values and logcat never truncates a long list.
+        for (String argument : mArguments) {
+            Log.i(TAG, "launch argument: " + argument);
+        }
     }
 
     /**

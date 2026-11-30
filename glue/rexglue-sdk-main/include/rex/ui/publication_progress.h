@@ -15,6 +15,8 @@ class PublicationProgress {
     const auto published = published_.load(std::memory_order_acquire);
     return published > accepted_.load(std::memory_order_acquire);
   }
+  // Whether the producer has published anything yet (it is running at all).
+  bool started() const { return published_.load(std::memory_order_acquire) != 0; }
  private:
   static void Advance(std::atomic<uint64_t>& destination, uint64_t value) {
     auto old = destination.load(std::memory_order_relaxed);

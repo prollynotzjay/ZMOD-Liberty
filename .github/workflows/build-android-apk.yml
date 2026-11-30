@@ -5,8 +5,16 @@ name: Android APK
 # Download the result from the run's "Artifacts" section.
 #
 # Starts by itself on a push to the mali-dimensity-8400 branch (except pushes that
-# only change documentation), or by hand from the Actions tab. The native build is very large: the first run takes hours,
-# and later runs are faster because the build folder is cached.
+# only change documentation), or by hand from the Actions tab. The native build is very large.
+#
+# Caching: ccache keeps the compiled objects by content (out/ccache). The build
+# folder itself is not cached: a checkout gives every source a new timestamp,
+# so Ninja would recompile everything from a restored folder anyway (the
+# earlier out/build cache saved almost nothing and helped no run). Only its two
+# ThinLTO caches are kept: libmain and the renderer are linked with ThinLTO,
+# whose per-module code generation ccache cannot cache; the linker's own cache
+# (--thinlto-cache-dir, keyed by module content and flags) reuses every module
+# that did not change. Gradle's downloads are cached by setup-java.
 
 on:
   push:
@@ -20,8 +28,6 @@ on:
       - '.github/ISSUE_TEMPLATE/**'
       - '.github/workflows/build-macos.yml'
       - '.github/workflows/repository-checks.yml'
-      # Profile recordings only matter to a "pgo: use" build started by hand.
-      - 'os/android/pgo/**'
   workflow_dispatch:
     inputs:
       gpu:
@@ -30,15 +36,15 @@ on:
         options: [mali, adreno]
         default: mali
       cpu:
-        description: 'CPU target: compatible = all phones; armv9 = Dimensity 8400 and newer only (faster, crashes on older phones)'
+        description: 'CPU target: compatible = all phones; armv9 = Dimensity 8400 and newer only (faster, crashes on older phones); a715 = Dimensity 8300/9200 class (ARMv9.0) and newer'
         type: choice
-        options: [compatible, armv9]
-        default: compatible
+        options: [compatible, armv9, a715]
+        default: a715
       pgo:
         description: 'Profile-guided optimization: off = normal; generate = recording APK (slower, for collecting a profile); use = optimized with the recordings in os/android/pgo'
         type: choice
         options: ['off', generate, use]
-        default: 'off'
+        default: use
 
 permissions:
   contents: read
@@ -49,7 +55,7 @@ concurrency:
 
 jobs:
   apk:
-    name: APK (${{ inputs.gpu || 'mali' }}, ${{ inputs.cpu || 'compatible' }}, pgo ${{ inputs.pgo || 'off' }})
+    name: APK (${{ inputs.gpu || 'mali' }}, ${{ inputs.cpu || 'a715' }}, pgo ${{ inputs.pgo || 'use' }})
     runs-on: windows-2022
     timeout-minutes: 360
     defaults:
@@ -57,10 +63,21 @@ jobs:
         shell: bash
     env:
       LIBERTY_GPU: ${{ inputs.gpu || 'mali' }}
-      LIBERTY_CPU: ${{ inputs.cpu || 'compatible' }}
-      LIBERTY_PGO: ${{ inputs.pgo || 'off' }}
+      # Pushes build for the test phone (Poco X6 Pro, Dimensity 8300 Ultra:
+      # Cortex-A715/A510) with the profile recordings in os/android/pgo. The
+      # APK does not run on phones with older cores (e.g. Cortex-A78, A77).
+      LIBERTY_CPU: ${{ inputs.cpu || 'a715' }}
+      LIBERTY_PGO: ${{ inputs.pgo || 'use' }}
       NDK_VER: 29.0.14206865
       STRIP: '1'
+      CCACHE_DIR: ${{ github.workspace }}/out/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      # With the dependency cache, under the repository's 10 GB cache limit.
+      CCACHE_MAXSIZE: 5G
+      CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime,time_macros
+      CCACHE_VERSION: 4.10.2
 
     steps:
       - name: Checkout
@@ -85,6 +102,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            os/android/*.gradle.kts
+            os/android/app/*.gradle.kts
+            os/android/gradle/wrapper/gradle-wrapper.properties
 
       - name: Install Android SDK platform and NDK r29
         run: |
@@ -92,20 +114,58 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" --install "ndk;$NDK_VER" "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Restore build cache
+      - name: Install ccache
+        run: |
+          curl -fsSL -o ccache.zip "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/ccache-$CCACHE_VERSION-windows-x86_64.zip"
+          python -m zipfile -e ccache.zip ccache-dist
+          exe="$(find ccache-dist -name ccache.exe | head -1)"
+          [ -n "$exe" ] || { echo "!! ccache.exe not found in the download"; exit 1; }
+          dir="$(cd "$(dirname "$exe")" && pwd)"
+          echo "$(cygpath -w "$dir")" >> "$GITHUB_PATH"
+          "$dir/ccache.exe" --version | head -1
+
+      - name: Restore compiler cache
         id: cache
         uses: actions/cache/restore@v4
         with:
           path: |
-            out/build
+            out/ccache
             out/host-tools
-          key: android-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-${{ github.sha }}
+            out/build/android-arm64/thinlto-cache
+            out/build/android-arm64/thinlto-cache-renderer
+          key: android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-${{ github.sha }}
           restore-keys: |
-            android-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-
-            android-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-
+            android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-
+            android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-
+
+      # The pinned dependencies (51 submodules) were downloaded on every run
+      # (~7 min). Their git object stores are cached: with the pinned commits
+      # already in .git/modules, the submodule update only checks them out.
+      # The key is the set of pinned commits; an older store is still used and
+      # only the missing commits are fetched.
+      - name: Dependency cache key
+        id: deps
+        run: |
+          pins="$( { git ls-tree -r HEAD | awk '$2 == "commit"'; cat .gitmodules; } | sha256sum | cut -c1-16)"
+          echo "key=deps-$pins" >> "$GITHUB_OUTPUT"
+
+      - name: Restore dependency cache
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .git/modules
+          key: ${{ steps.deps.outputs.key }}
+          restore-keys: deps-
 
       - name: Fetch pinned dependencies and apply patches
-        run: python tools/setup_repo.py
+        run: python tools/setup_repo.py --jobs 8
+
+      - name: Save dependency cache
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .git/modules
+          key: ${{ steps.deps.outputs.key }}
 
       - name: Build the Vulkan driver proxy
         run: |
@@ -122,14 +182,22 @@ jobs:
           export JAVA_HOME="$(cygpath -u "$JAVA_HOME")"
           bash os/android/scripts/build_native.sh
 
-      - name: Save build cache
+      - name: Compiler cache statistics
+        if: always()
+        run: |
+          ccache --show-stats || true
+          du -sh out/ccache out/host-tools out/build/android-arm64/thinlto-cache* 2>/dev/null || true
+
+      - name: Save compiler cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
-            out/build
+            out/ccache
             out/host-tools
-          key: android-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-${{ github.sha }}
+            out/build/android-arm64/thinlto-cache
+            out/build/android-arm64/thinlto-cache-renderer
+          key: android-ccache-${{ env.LIBERTY_GPU }}-${{ env.LIBERTY_CPU }}-pgo-${{ env.LIBERTY_PGO }}-${{ github.sha }}
 
       - name: Package the APK
         run: |
@@ -145,6 +213,7 @@ jobs:
           SUFFIX="$(grep -o 'versionSuffix *= *"[^"]*"' os/android/app/build.gradle.kts | head -1 | sed 's/.*"\(.*\)"/\1/')"
           VERSION="$VERSION$SUFFIX"
           [ "$LIBERTY_CPU" = "armv9" ] && VERSION="$VERSION-armv9"
+          [ "$LIBERTY_CPU" = "a715" ] && VERSION="$VERSION-a715"
           [ "$LIBERTY_PGO" = "generate" ] && VERSION="$VERSION-pgo-recording"
           [ "$LIBERTY_PGO" = "use" ] && VERSION="$VERSION-pgo"
           cp os/android/app/build/outputs/apk/debug/app-debug.apk "ZMOD-Liberty-$VERSION.apk"
@@ -158,3 +227,12 @@ jobs:
           path: ${{ env.APK_NAME }}
           if-no-files-found: error
           retention-days: 30
+
+      # Function names for simpleperf profiles of this (stripped) APK.
+      - name: Upload the symbol lists
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-${{ env.APK_NAME }}
+          path: out/symbols
+          if-no-files-found: ignore
+          retention-days: 14

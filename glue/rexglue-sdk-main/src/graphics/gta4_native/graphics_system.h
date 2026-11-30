@@ -41,6 +41,11 @@
 #include <rex/system/interfaces/graphics.h>
 #include <rex/ui/vulkan/device.h>
 
+// Vulkan Memory Allocator handles (vk_mem_alloc.h declares them the same way);
+// the full header is only needed in graphics_system.cpp.
+typedef struct VmaAllocator_T* VmaAllocator;
+typedef struct VmaAllocation_T* VmaAllocation;
+
 #include "postfx_resource_pool.h"
 #include "dirty_state_delta.h"
 #include "frame_constant_arena.h"
@@ -206,6 +211,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   struct ProducerDeviceShaderState {
     uint32_t pixel_shader = 0;
     uint32_t vertex_shader = 0;
+    uint32_t vertex_declaration = 0;  // as the worker's pipeline state sees it
   };
 
   struct NativeVertexDeclaration {
@@ -475,6 +481,30 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   };
 
   struct NativeTextureImage;
+  // A shadow batch's further draw with the leader's vertex layout
+  // (gta4_native_shadow_batch_draws): the leader's captured state with its own
+  // stream 0, index buffer, primitive and count. Recorded right after the
+  // leader, with the leader's pipeline, constants and textures.
+  struct NativeBatchDraw {
+    std::shared_ptr<const NativeBufferResource> vertex_buffer;
+    std::shared_ptr<const NativeBufferResource> index_buffer;
+    uint32_t primitive_type = 0;
+    uint32_t index_count = 0;
+  };
+
+  // A later shadow drawable appended to a staged batch leader
+  // (gta4_native_shadow_batch_segments): its world matrices (c0-c15) and its
+  // meshes. The render worker turns each into a command of its own (the
+  // leader's state with these constants), right after the leader.
+  struct NativeBatchSegment {
+    // The vertex and pixel constants that changed since the previous drawable
+    // (the dirty groups' current values), applied in order by the worker.
+    ConstantPayloadDelta vertex_constants;
+    ConstantPayloadDelta pixel_constants;
+    std::vector<NativeBatchDraw> draws;
+    uint64_t draw_id = 0;
+  };
+
   struct NativeCommand {
     // User-provided so pool construction does not zero the whole ~3 KB
     // command before running the member initializers below.
@@ -530,6 +560,9 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     std::shared_ptr<const NativeShaderState> shader_state;
     std::shared_ptr<const NativePipelineState> pipeline_state;
     std::shared_ptr<const NativeBufferResource> index_buffer;
+    std::shared_ptr<const std::vector<NativeBatchDraw>> batch_extras;
+    // Producer-owned while the command is staged; the worker expands it.
+    std::shared_ptr<std::vector<NativeBatchSegment>> batch_segments;
     NativeTextureImage* temporal_scene_binding = nullptr;
     // Hash of the texture inputs PrepareFrameTextures compares between draws
     // (used mask; per used stage the pipeline's texture handle, the texture
@@ -994,7 +1027,12 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
 
   struct NativeImageResource {
     VkImage image = VK_NULL_HANDLE;
+    // Exactly one of memory (a dedicated allocation) and vma_allocation (a
+    // sub-allocation from texture_vma_allocator_) is set for a live image.
+    // memory stays VK_NULL_HANDLE for sub-allocations, so the memory-identity
+    // checks between images never see two textures sharing a VMA block.
     VkDeviceMemory memory = VK_NULL_HANDLE;
+    VmaAllocation vma_allocation = nullptr;
     VkImageView view = VK_NULL_HANDLE;
     VkDeviceSize allocation_size = 0;
     uint32_t memory_type = UINT32_MAX;
@@ -1477,6 +1515,9 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     }
   };
 
+  // True when a sun shadow map draw, clear or resolve is left out of this
+  // frame's capture (gta4_native_shadow_interval > 1). command_capture_mutex_.
+  bool SkipShadowCapture(const void* command, size_t command_size);
   bool ValidateAndCopyCommand(const void* command, size_t command_size,
                               NativeCommand& native_command);
   void TraceNativeRendererEvent(std::string_view point, std::string_view details = {});
@@ -1519,6 +1560,8 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   // Index count RecordIndexedPrimitive uses instead of the command's own when
   // consecutive equivalent draws are recorded as one (0: none).
   uint32_t indexed_merge_count_override_ = 0;
+  // Set while RecordIndexedPrimitive records one of a command's batch_extras.
+  const NativeBatchDraw* indexed_extra_ = nullptr;
   void BindNativeVertexBuffer(VkCommandBuffer command_buffer, uint32_t binding, VkBuffer buffer,
                               VkDeviceSize offset);
   bool InitializeShaderCache();
@@ -2022,6 +2065,111 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::shared_ptr<const NativePipelineState> SnapshotPipeline(const NativeCommand&, bool);
   NativeOwnedCommands<NativeCommand> current_frame_;
   DirtyStateDelta producer_dirty_delta_;     // command_capture_mutex_
+  // gta4_native_fixed_state_memo: the previous draw's decoded fixed-function
+  // state and its hash; an equal state reuses the hash.
+  NativeFixedFunctionState producer_last_fixed_state_{};  // command_capture_mutex_
+  uint64_t producer_last_fixed_state_hash_ = 0;            // command_capture_mutex_
+  bool producer_last_fixed_state_valid_ = false;           // command_capture_mutex_
+  // Native draw path mode 4: the decoded state of the last fully captured
+  // shadow caster. Valid while only shadow casters and their vertex input
+  // follow it (SubmitTitleCommand clears it on anything else).
+  struct ProducerShadowTemplate {
+    bool valid = false;
+    uint32_t device = 0;
+    NativeFixedFunctionState fixed_state{};
+    uint64_t fixed_state_hash = 0;
+    std::array<SurfaceDescriptor, kRenderTargetCount> render_targets{};
+    SurfaceDescriptor depth_stencil{};
+  };
+  ProducerShadowTemplate producer_shadow_template_;  // command_capture_mutex_
+  // Mode 4's capture timings (ticks), logged every 10 s.
+  struct ProducerShadowStats {
+    uint64_t window_begin = 0;
+    uint64_t draws = 0, reused = 0;
+    uint64_t total = 0, constants = 0, fixed_and_targets = 0, buffers = 0, textures = 0;
+  };
+  ProducerShadowStats producer_shadow_stats_;  // command_capture_mutex_
+  // gta4_native_capture_timing: where a title command's capture time goes.
+  struct ProducerCaptureTiming {
+    uint64_t window_begin = 0;
+    uint64_t draws = 0, others = 0, coalesced = 0;
+    uint64_t draw_total = 0, other_total = 0, lock_wait = 0;
+    uint64_t validate = 0, temporal = 0, protection = 0, publish = 0, publishes = 0;
+    // Inside validate (ValidateAndCopyCommand) and protection, per draw.
+    uint64_t constants = 0, fixed_and_targets = 0, buffers = 0, textures = 0;
+    uint64_t buffer_captures = 0, textured_draws = 0, protection_collect = 0;
+    // Mode 5 batch draws copied from the batch's first captured draw.
+    uint64_t batch_clones = 0, batch_draws = 0;
+  };
+  ProducerCaptureTiming producer_capture_timing_;  // command_capture_mutex_
+  // Mode 5 batch reuse (gta4_native_shadow_batch_reuse): the batch's first
+  // draw as captured, copied for the batch's other meshes with only their
+  // vertex and index buffers swapped (command_capture_mutex_).
+  bool producer_batch_capture_ = false;
+  std::shared_ptr<NativeCommand> producer_batch_template_;
+  // The next batched shadow draw's further draws (gta4_native_shadow_batch_draws).
+  std::shared_ptr<const std::vector<NativeBatchDraw>> producer_batch_extras_;
+  // The staged shadow batch draw later drawables may append to, and what an
+  // appended drawable must share with it (command_capture_mutex_).
+  NativeCommand* producer_batch_leader_ = nullptr;
+  uint32_t producer_batch_leader_device_ = 0;
+  uint32_t producer_batch_leader_declaration_ = 0;
+  uint32_t producer_batch_leader_stride_ = 0;
+  LightingContext producer_batch_leader_lighting_{};
+  // Replay census (gta4_native_capture_timing, every 8th frame): for each
+  // indexed draw, keyed by its index buffer, range, base vertex and its
+  // ordinal among equal keys in the frame, what changed since that draw was
+  // last sampled. Says what a cached native draw would have to update.
+  struct ProducerReplayRecord {
+    uint32_t frame = 0;
+    uint32_t vertex_shader = 0, pixel_shader = 0;
+    const void* vertex_buffer = nullptr;
+    uint64_t textures = 0, guest_textures = 0, fixed_state = 0;
+    NativeFixedFunctionState fixed{};
+    std::array<uint32_t, 256> vertex_registers{};
+    std::array<uint32_t, 224> pixel_registers{};
+  };
+  struct ProducerReplayPhase {
+    uint64_t samples = 0, seen = 0, same_shaders = 0, same_textures = 0, same_fixed = 0;
+    uint64_t same_vertex_buffer = 0, pixel_same = 0, vertex_changed = 0, pixel_changed = 0;
+    uint64_t replayable = 0, textured = 0, same_guest_textures = 0;
+    // Changed since the last sample and also unlike the previous draw: set for
+    // this draw (per instance or per material), not a per-frame global.
+    uint64_t vertex_own = 0, pixel_own = 0, pixel_own_same = 0;
+    std::unordered_map<uint64_t, uint32_t> shader_pairs;
+  };
+  struct ProducerReplayCensus {
+    uint64_t window_begin = 0;
+    uint32_t vertex_shader = 0, pixel_shader = 0;
+    uint32_t occurrences_frame = UINT32_MAX;
+    std::unordered_map<uint64_t, uint32_t> occurrences;
+    std::unordered_map<uint64_t, ProducerReplayRecord> records;
+    std::array<ProducerReplayPhase, 41> phases{};
+    std::array<uint64_t, 256> vertex_changes{};
+    std::array<uint64_t, 224> pixel_changes{};
+    // The previous sampled draw's registers (same frame), to tell per-frame
+    // globals from registers set per draw.
+    uint32_t previous_frame = UINT32_MAX;
+    std::array<uint32_t, 256> previous_vertex{};
+    std::array<uint32_t, 224> previous_pixel{};
+    // Fixed-state words (4-byte offsets into NativeFixedFunctionState) that
+    // differ when the fixed-state hash does.
+    std::array<uint64_t, sizeof(NativeFixedFunctionState) / 4> fixed_word_changes{};
+  };
+  ProducerReplayCensus producer_replay_census_;  // command_capture_mutex_
+  void SampleReplayCensus(const NativeCommand& native_command, std::span<const uint8_t> device_state,
+                          uint64_t draw_key);
+  // Streams each registered vertex declaration reads (a bit per stream), for
+  // gta4_native_capture_declared_streams.
+  std::unordered_map<uint32_t, uint32_t> producer_declaration_streams_;  // command_capture_mutex_
+  // Mode 5: the vertex input of the batched draw being captured, which the
+  // device memory does not hold (it keeps the drawable's last draw's).
+  struct ProducerExplicitInput {
+    bool active = false;
+    uint32_t vertex_buffer = 0;
+    uint32_t index_buffer = 0;
+  };
+  ProducerExplicitInput producer_explicit_input_;  // command_capture_mutex_
   struct CapacityPointerHash {
     size_t operator()(uintptr_t value) const noexcept { return size_t(NativeMixHash(value)); }
   };
@@ -2163,6 +2311,9 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   void ApplyFpsGuardLevel(uint32_t level);
   uint32_t fps_guard_level_ = 0;
   uint32_t fps_guard_applied_level_ = UINT32_MAX;
+  // The user's reflection intervals, read before the guard first writes them:
+  // the guard only ever renders reflections less often than these.
+  uint32_t fps_guard_user_water_ = UINT32_MAX, fps_guard_user_environment_ = UINT32_MAX;
   uint64_t fps_guard_changed_tick_ = 0;
   uint64_t fps_guard_slow_since_tick_ = 0;
   uint64_t fps_guard_fast_since_tick_ = 0;
@@ -2224,6 +2375,13 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::mutex command_capture_mutex_;
   // State commands absorbed since the last queued command (command_capture_mutex_).
   std::vector<uint8_t> producer_pending_state_;
+  // Shadow interval skip (command_capture_mutex_): presents captured, the
+  // shadow map's depth surface, and the constant dirty bits of the draws and
+  // clears left out, merged into the next captured one of the same device.
+  uint64_t producer_shadow_frame_ = 0;
+  uint32_t producer_shadow_depth_handle_ = 0;
+  uint32_t producer_skipped_dirty_device_ = 0;
+  NativeDirtyWords producer_skipped_dirty_{};
   std::mutex device_snapshot_mutex_;
   std::unordered_map<uint32_t, std::shared_ptr<const std::vector<uint8_t>>> last_device_snapshots_;
   std::unordered_set<uint32_t> initialized_constant_capture_devices_;
@@ -2817,6 +2975,26 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   uint64_t texture_image_evicted_bytes_ = 0;
   uint64_t texture_allocation_retry_count_ = 0;
   uint64_t texture_allocation_failure_count_ = 0;
+  // Sub-allocates CPU-uploaded texture images from large memory blocks instead
+  // of one vkAllocateMemory per image. Internally synchronized: the texture
+  // reclaimer frees images on its own thread. Destroyed after every texture.
+  VmaAllocator texture_vma_allocator_ = nullptr;
+  bool texture_vma_allocator_failed_ = false;
+  // Recorder-thread caches for texture creation: the driver's image format
+  // limits per (format, type, tiling, usage, flags) - nullopt when that tuple
+  // is unsupported - and the device memory properties. Both are constant for
+  // the device; asking the driver for every new texture added up during
+  // streaming bursts (hundreds of new textures in one frame).
+  std::map<std::array<uint32_t, 5>, std::optional<VkImageFormatProperties>>
+      texture_image_format_cache_;
+  std::optional<VkPhysicalDeviceMemoryProperties> texture_memory_properties_;
+  uint64_t texture_vma_allocation_count_ = 0;
+  // gta4_native_texture_create_budget_ms (recorder thread): the frame whose
+  // budget is being spent, the ticks spent creating new guest texture images
+  // in it, and whether the last GetOrCreateTextureImage call deferred one.
+  uint64_t texture_create_budget_frame_ = UINT64_MAX;
+  uint64_t texture_create_spent_ticks_ = 0;
+  bool last_texture_deferred_ = false;
   std::vector<std::unique_ptr<NativeSurfaceImage>> native_surface_images_;
   std::unordered_map<uint32_t, std::vector<NativeSurfaceImage*>> surface_images_by_handle_;
   struct NativeTextureReadback {

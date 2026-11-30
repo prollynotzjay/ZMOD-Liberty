@@ -30,6 +30,10 @@
 
 REXCVAR_DEFINE_BOOL(host_present_from_non_ui_thread, true, "UI/Presenter",
                     "Allow presentation from non-UI thread");
+REXCVAR_DEFINE_BOOL(present_late_latch, true, "UI/Presenter",
+                    "With a frame limit: when a paint slot comes before the next game frame, "
+                    "wait up to half a frame period for it instead of repainting the previous "
+                    "image, so a slightly late frame keeps its display time (no ~70 ms frame)");
 
 REXCVAR_DEFINE_BOOL(present_letterbox, true, "UI/Presenter",
                     "Enable letterboxing for non-native aspect ratios");
@@ -1813,6 +1817,25 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
     if (display_target) return PaintResult::kNotPresented;
     paint_retry_delay_ns_.store(pacing_attempt_.delay_ns, std::memory_order_relaxed);
     return PaintResult::kNotPresentedRetry;
+  }
+  // Late latching. The slot has come but the producer has not published a new
+  // frame since the last present. Painting now would show the previous image
+  // again and leave the new one waiting a whole period for the next slot, with
+  // the render thread blocked on its admission meanwhile: a 1 ms miss became a
+  // ~70 ms frame (measured on Mali). The display target is slot + period, so
+  // waiting up to half a period for the new frame still meets it. A new
+  // publication requests a paint by itself; otherwise retry when the grace
+  // window ends and repaint the previous image then.
+  if (pacing_attempt_.fps && !display_target && REXCVAR_GET(present_late_latch) &&
+      pacing_attempt_.slot_ns && publication_progress_.started() &&
+      !publication_progress_.pending()) {
+    const uint64_t now_ns = FramePacerNowNs();
+    const uint64_t grace_end_ns = pacing_attempt_.slot_ns + frame_pacer_.period() / 2;
+    if (now_ns < grace_end_ns) {
+      paint_retry_delay_ns_.store(std::max<uint64_t>(grace_end_ns - now_ns, 500'000),
+                                  std::memory_order_relaxed);
+      return PaintResult::kNotPresentedRetry;
+    }
   }
   paint_retry_delay_ns_.store(1'000'000, std::memory_order_relaxed);
   const uint64_t paint_begin_ns = FramePacerNowNs();

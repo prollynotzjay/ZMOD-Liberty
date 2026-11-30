@@ -1,3 +1,5 @@
+#include "gta4_aim_assist.h"
+
 namespace gta4::input {
 namespace {
 
@@ -13,6 +15,10 @@ MouseRotation TakeMouseRotation(uint8_t* base, uint32_t control, uint32_t camera
   auto rotation = MouseDisplacement(epoch.state.mouse_dx, epoch.state.mouse_dy,
       epoch.state.mouse_sensitivity, epoch.state.invert_mouse_y, fov);
   if (wrap_yaw) rotation.yaw = WrapMouseYaw(rotation.yaw);
+  // Aim assist slowdown near a target (1 outside the aim camera).
+  const double assist_scale = gta4::aim_assist::LookScale();
+  rotation.yaw *= assist_scale;
+  rotation.pitch *= assist_scale;
   if (!rotation.moving()) return {};
   // Guest camera updates run on the calling game thread. No host pointers or
   // allocations survive a poll; camera addresses are identity tokens only.

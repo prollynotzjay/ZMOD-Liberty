@@ -16,6 +16,7 @@
 #include <SDL3/SDL.h>
 
 #include <rex/crypto/sha256.h>
+#include <rex/cvar.h>
 #include <rex/filesystem.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/vfs.h>
@@ -29,6 +30,14 @@ extern "C" {
 #ifndef GTA4_BUTTON_PROMPT_ASSET_ROOT
 #error "GTA4_BUTTON_PROMPT_ASSET_ROOT must point to the button prompt assets"
 #endif
+
+REXCVAR_DEFINE_STRING(gta4_button_prompts, "auto", "GTA IV/Frontend",
+                      "On-screen button prompts: auto (from the controller connected at start) or "
+                      "a fixed set: xbox360, xbox_one, xbox_series_x, ps3, ps4, ps5, switch, "
+                      "steam_deck, steam_controller. Applies at the next launch")
+    .allowed({"auto", "xbox360", "xbox_one", "xbox_series_x", "ps3", "ps4", "ps5", "switch",
+              "steam_deck", "steam_controller"})
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace gta4::button_prompts {
 namespace {
@@ -403,6 +412,11 @@ std::string Lowercase(std::string_view value) {
 }
 
 std::string SelectVariant() {
+  const std::string forced = REXCVAR_GET(gta4_button_prompts);
+  if (!forced.empty() && forced != "auto") {
+    REXLOG_INFO("Button prompts: {} (gta4_button_prompts)", forced);
+    return forced;
+  }
   SDL_UpdateGamepads();
   int count = 0;
   SDL_JoystickID* gamepads = SDL_GetGamepads(&count);
