@@ -796,7 +796,7 @@ public class LauncherActivity extends Activity {
                     new String[] {"false", "true"}),
             new GraphicsSetting("Shadow batch reuse",
                     "Shadows: capture a drawable's first mesh in full and reuse it for the "
-                    "drawable's other meshes (same matrices and state). Less CPU time",
+                    + "drawable's other meshes (same matrices and state). Less CPU time",
                     new String[] {"gta4_native_shadow_batch_reuse"},
                     new String[] {"Default", "Off", "On"},
                     new String[] {"false", "true"}),
