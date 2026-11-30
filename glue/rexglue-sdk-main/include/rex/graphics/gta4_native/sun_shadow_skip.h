@@ -12,4 +12,7 @@ namespace rex::graphics::gta4_native {
 // are separate libraries, and each would get its own copy of an inline variable.
 std::atomic<uint32_t>& SunShadowDepthHandle();
 std::atomic<bool>& SunShadowFrameSkipped();
+// The retail render phase of the draw list this thread is running (set by the
+// title's draw-list hook while the census is on; UINT32_MAX outside a list).
+uint32_t& CurrentRetailPhase();
 }  // namespace rex::graphics::gta4_native

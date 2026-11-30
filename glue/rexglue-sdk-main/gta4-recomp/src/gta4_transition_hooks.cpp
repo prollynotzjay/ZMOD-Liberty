@@ -19,6 +19,8 @@
 #include <rex/diagnostics/gta4_transition.h>
 #include <rex/thread.h>
 
+#include <rex/graphics/gta4_native/sun_shadow_skip.h>
+
 #include "gta4_draw_census.h"
 #include "gta4_init.h"
 #include "gta4_gpu_pass_context.h"
@@ -373,9 +375,14 @@ extern "C" void sub_821BB2D0(PPCContext& ctx, uint8_t* base) {
       (generation << 32) | rex::thread::current_thread_system_id());
 
   const uint32_t census_previous_phase = census::current_phase;
-  if (census_enabled) census::current_phase = census_list.phase;
+  uint32_t& shared_phase = rex::graphics::gta4_native::CurrentRetailPhase();
+  const uint32_t shared_previous_phase = shared_phase;
+  if (census_enabled) census::current_phase = shared_phase = census_list.phase;
   __imp__sub_821BB2D0(ctx, base);
-  if (census_enabled) census::current_phase = census_previous_phase;
+  if (census_enabled) {
+    census::current_phase = census_previous_phase;
+    shared_phase = shared_previous_phase;
+  }
 
   const uint64_t elapsed =
       rex::chrono::Clock::QueryHostTickCount() - begin_tick;

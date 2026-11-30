@@ -4310,6 +4310,16 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
                           peek.type == CommandType::kDrawIndexedPrimitive;
     }
   }
+  if (capture_timing && title_command_size >= sizeof(SetShaderCommand)) {
+    CommandHeader peek{};
+    std::memcpy(&peek, title_command, sizeof(peek));
+    if (peek.type == CommandType::kSetVertexShader || peek.type == CommandType::kSetPixelShader) {
+      SetShaderCommand bind;
+      std::memcpy(&bind, title_command, sizeof(bind));
+      (peek.type == CommandType::kSetVertexShader ? producer_replay_census_.vertex_shader
+                                                  : producer_replay_census_.pixel_shader) = bind.shader;
+    }
+  }
   // Native draw path mode 4: the shadow template stays valid only while shadow
   // casters and their vertex input follow it; anything else may change state
   // the reused fields depend on (shaders, targets, textures, other draws that
@@ -4966,6 +4976,128 @@ bool Gta4NativeGraphicsSystem::SkipShadowCapture(const void* command, size_t com
   return true;
 }
 
+void Gta4NativeGraphicsSystem::SampleReplayCensus(const NativeCommand& native_command,
+                                                  std::span<const uint8_t> device_state,
+                                                  uint64_t draw_key) {
+  ProducerReplayCensus& census = producer_replay_census_;
+  const uint32_t frame = g_native_memory_profile_event_frame.load(std::memory_order_relaxed);
+  if (census.occurrences_frame != frame) {
+    census.occurrences.clear();
+    census.occurrences_frame = frame;
+  }
+  const uint32_t ordinal = census.occurrences[draw_key]++;
+  const uint64_t key = draw_key ^ (uint64_t{ordinal} * 0x165667B19E3779F9ull);
+  const uint32_t phase_index = std::min<uint32_t>(CurrentRetailPhase(), 40);
+  ProducerReplayPhase& phase = census.phases[phase_index];
+  ++phase.samples;
+  if (native_command.used_texture_mask) ++phase.textured;
+  ++phase.shader_pairs[(uint64_t{census.vertex_shader} << 32) | census.pixel_shader];
+
+  const auto registers = [](std::span<const uint8_t> bytes, auto& out) {
+    for (size_t index = 0; index < out.size(); ++index) {
+      uint32_t words[4];
+      std::memcpy(words, bytes.data() + index * 16, 16);
+      uint32_t h = words[0] * 0x9E3779B1u;
+      h = (h ^ words[1]) * 0x85EBCA77u;
+      h = (h ^ words[2]) * 0xC2B2AE3Du;
+      out[index] = (h ^ words[3]) * 0x27D4EB2Fu;
+    }
+  };
+  ProducerReplayRecord current;
+  current.frame = frame;
+  current.vertex_shader = census.vertex_shader;
+  current.pixel_shader = census.pixel_shader;
+  current.vertex_buffer = native_command.vertex_buffers[0].get();
+  current.fixed_state = native_command.captured_fixed_function_state_hash;
+  uint64_t textures = native_command.used_texture_mask;
+  for (uint32_t stage = 0; stage < kTextureStageCount; ++stage) {
+    if (native_command.used_texture_mask & (1u << stage))
+      textures = (textures ^ uint64_t(uintptr_t(native_command.textures[stage].get()))) *
+                 0x100000001B3ull;
+  }
+  current.textures = textures;
+  registers(device_state.subspan(kVertexConstantsOffset, kVertexConstantsSize),
+            current.vertex_registers);
+  registers(device_state.subspan(kPixelConstantsOffset, kPixelConstantsSize),
+            current.pixel_registers);
+
+  auto found = census.records.find(key);
+  if (found != census.records.end() && found->second.frame != frame) {
+    const ProducerReplayRecord& last = found->second;
+    ++phase.seen;
+    const bool shaders = last.vertex_shader == current.vertex_shader &&
+                         last.pixel_shader == current.pixel_shader;
+    const bool same_textures = last.textures == current.textures;
+    const bool fixed = last.fixed_state == current.fixed_state;
+    const bool buffer = last.vertex_buffer == current.vertex_buffer;
+    uint32_t vertex_changed = 0, pixel_changed = 0;
+    for (size_t index = 0; index < current.vertex_registers.size(); ++index) {
+      if (current.vertex_registers[index] != last.vertex_registers[index]) {
+        ++vertex_changed;
+        ++census.vertex_changes[index];
+      }
+    }
+    for (size_t index = 0; index < current.pixel_registers.size(); ++index) {
+      if (current.pixel_registers[index] != last.pixel_registers[index]) {
+        ++pixel_changed;
+        ++census.pixel_changes[index];
+      }
+    }
+    phase.same_shaders += shaders;
+    phase.same_textures += same_textures;
+    phase.same_fixed += fixed;
+    phase.same_vertex_buffer += buffer;
+    phase.pixel_same += pixel_changed == 0;
+    phase.vertex_changed += vertex_changed;
+    phase.pixel_changed += pixel_changed;
+    // Replayable from a cache: same programs, textures, state and mesh, with
+    // at most a few registers (the matrices, fade or tint) patched per draw.
+    phase.replayable += shaders && same_textures && fixed && buffer && vertex_changed <= 16 &&
+                        pixel_changed <= 4;
+  }
+  if (census.records.size() > 12288) census.records.clear();
+  census.records[key] = current;
+
+  const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+  const uint64_t frequency = rex::chrono::Clock::QueryHostTickFrequency();
+  if (!census.window_begin) census.window_begin = now;
+  if (!frequency || now - census.window_begin < frequency * 10) return;
+  census.window_begin = now;
+  const auto percent = [](uint64_t part, uint64_t whole) {
+    return whole ? 100.0 * double(part) / double(whole) : 0.0;
+  };
+  for (uint32_t index = 0; index < census.phases.size(); ++index) {
+    ProducerReplayPhase& p = census.phases[index];
+    if (!p.samples) continue;
+    REXLOG_INFO("gta4-native-replay-census: phase={} sampled-draws={} textured={:.0f}% "
+                "shader-pairs={} seen-before={:.0f}% | of seen: same shaders={:.0f}% "
+                "textures={:.0f}% fixed-state={:.0f}% vertex-buffer={:.0f}% ps-constants={:.0f}% "
+                "| changed registers/draw vs={:.1f} ps={:.1f} | replayable={:.0f}%",
+                index == 40 ? -1 : int(index), p.samples, percent(p.textured, p.samples),
+                p.shader_pairs.size(), percent(p.seen, p.samples), percent(p.same_shaders, p.seen),
+                percent(p.same_textures, p.seen), percent(p.same_fixed, p.seen),
+                percent(p.same_vertex_buffer, p.seen), percent(p.pixel_same, p.seen),
+                p.seen ? double(p.vertex_changed) / double(p.seen) : 0.0,
+                p.seen ? double(p.pixel_changed) / double(p.seen) : 0.0,
+                percent(p.replayable, p.seen));
+    p = {};
+  }
+  const auto top = [](const auto& changes, const char* name) {
+    std::vector<std::pair<uint64_t, uint32_t>> order;
+    for (uint32_t index = 0; index < changes.size(); ++index)
+      if (changes[index]) order.emplace_back(changes[index], index);
+    std::sort(order.rbegin(), order.rend());
+    if (order.size() > 24) order.resize(24);
+    std::string line;
+    for (const auto& [count, index] : order) line += fmt::format(" c{}:{}", index, count);
+    REXLOG_INFO("gta4-native-replay-census: most-changed {} registers:{}", name, line);
+  };
+  top(census.vertex_changes, "vs");
+  top(census.pixel_changes, "ps");
+  census.vertex_changes = {};
+  census.pixel_changes = {};
+}
+
 bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_t command_size,
                                                       NativeCommand& native_command) {
   auto reject = [command_size](CommandType type, const char* reason) {
@@ -5418,10 +5550,13 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
   // shaders cannot have changed since the previous fully captured one reuses
   // its decoded state (see SubmitTitleCommand for when the template is kept).
   bool shadow_caster = false;
+  uint64_t replay_draw_key = 0;
   if (header.type == CommandType::kDrawIndexedPrimitive) {
     DrawIndexedPrimitiveCommand draw;
     std::memcpy(&draw, command, sizeof(draw));
     shadow_caster = (draw.origin_flags & kDrawCommandOriginShadowCaster) != 0;
+    replay_draw_key = (uint64_t{draw.start_index} << 40) ^ (uint64_t{draw.index_count} << 16) ^
+                      uint64_t(uint32_t(draw.base_vertex)) * 0x9E3779B97F4A7C15ull;
   }
   bool shadow_reuse = false;
   const bool section_timing = draw_command && REXCVAR_GET(gta4_native_capture_timing);
@@ -5801,6 +5936,16 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
     timing.textures += end - shadow_buffers_end;
     if (native_command.used_texture_mask) ++timing.textured_draws;
     if (native_command.index_buffer) ++timing.buffer_captures;
+    if (replay_draw_key && native_command.index_buffer &&
+        (g_native_memory_profile_event_frame.load(std::memory_order_relaxed) & 7) == 0) {
+      const uint8_t* device_memory =
+          memory_->TranslateVirtual<const uint8_t*>(CommandDevice(header.type, command));
+      if (device_memory) {
+        SampleReplayCensus(native_command, std::span<const uint8_t>(device_memory, kGuestDeviceSize),
+                           replay_draw_key ^ (uint64_t(uintptr_t(native_command.index_buffer.get())) *
+                                              0xC2B2AE3D27D4EB4Full));
+      }
+    }
   }
   if (shadow_caster) {
     if (!shadow_reuse && native_command.used_texture_mask) producer_shadow_template_.valid = false;

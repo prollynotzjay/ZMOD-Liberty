@@ -74,4 +74,8 @@ std::atomic<bool>& SunShadowFrameSkipped() {
   static std::atomic<bool> skipped{false};
   return skipped;
 }
+uint32_t& CurrentRetailPhase() {
+  static thread_local uint32_t phase = UINT32_MAX;
+  return phase;
+}
 }  // namespace rex::graphics::gta4_native

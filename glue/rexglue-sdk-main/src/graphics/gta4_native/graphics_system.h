@@ -2071,6 +2071,37 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     uint64_t buffer_captures = 0, textured_draws = 0, protection_collect = 0;
   };
   ProducerCaptureTiming producer_capture_timing_;  // command_capture_mutex_
+  // Replay census (gta4_native_capture_timing, every 8th frame): for each
+  // indexed draw, keyed by its index buffer, range, base vertex and its
+  // ordinal among equal keys in the frame, what changed since that draw was
+  // last sampled. Says what a cached native draw would have to update.
+  struct ProducerReplayRecord {
+    uint32_t frame = 0;
+    uint32_t vertex_shader = 0, pixel_shader = 0;
+    const void* vertex_buffer = nullptr;
+    uint64_t textures = 0, fixed_state = 0;
+    std::array<uint32_t, 256> vertex_registers{};
+    std::array<uint32_t, 224> pixel_registers{};
+  };
+  struct ProducerReplayPhase {
+    uint64_t samples = 0, seen = 0, same_shaders = 0, same_textures = 0, same_fixed = 0;
+    uint64_t same_vertex_buffer = 0, pixel_same = 0, vertex_changed = 0, pixel_changed = 0;
+    uint64_t replayable = 0, textured = 0;
+    std::unordered_map<uint64_t, uint32_t> shader_pairs;
+  };
+  struct ProducerReplayCensus {
+    uint64_t window_begin = 0;
+    uint32_t vertex_shader = 0, pixel_shader = 0;
+    uint32_t occurrences_frame = UINT32_MAX;
+    std::unordered_map<uint64_t, uint32_t> occurrences;
+    std::unordered_map<uint64_t, ProducerReplayRecord> records;
+    std::array<ProducerReplayPhase, 41> phases{};
+    std::array<uint64_t, 256> vertex_changes{};
+    std::array<uint64_t, 224> pixel_changes{};
+  };
+  ProducerReplayCensus producer_replay_census_;  // command_capture_mutex_
+  void SampleReplayCensus(const NativeCommand& native_command, std::span<const uint8_t> device_state,
+                          uint64_t draw_key);
   // Streams each registered vertex declaration reads (a bit per stream), for
   // gta4_native_capture_declared_streams.
   std::unordered_map<uint32_t, uint32_t> producer_declaration_streams_;  // command_capture_mutex_

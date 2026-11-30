@@ -335,8 +335,10 @@ code is the rest. The capture's own timer covers only 2.1 us of it (constants
 ~2.8 us is outside ValidateAndCopyCommand. At ~90k draws a second over all
 passes, the capture is likely ~40% of the render thread.
 
-So steps 4 and 5 as planned (native walks of the scene, peds, water) would
-save little: they cut the game's part, and the game's part is the small one.
+So native walks of the scene (upstream's level C style traversal) would save
+little: they cut the game's part, and the game's part is the small one.
+(Corrected later the same day: step 4 as written in section 5 bypasses the
+capture for opaque scenery, which is the big part, so it is not in that group.)
 The plan changes to:
 
 1. **Skip work that is thrown away.** The shadow, water and environment
@@ -480,3 +482,19 @@ default until a step passes both the PC compare and a phone run.
 **How to read it.**
 - The material-eval ms/s, against the phase's list ms/s, is the most step 4 can save in that phase.
 - Calls per key says how cacheable the work is. A high value means the same meshes repeat across frames, so a per-key cache of the resolved draw (shader, textures, buffers, material constants) pays off.
+
+**Replay census** (same Debug Log runs, `gta4-native-replay-census:`). Every
+8th frame, each indexed draw (keyed by its index buffer, range, base vertex
+and its ordinal among equal keys) is compared with the last sampled time it
+was drawn. Per phase:
+- the share seen before;
+- the share with the same shaders, textures, fixed state, vertex buffer and
+  pixel constants;
+- the vertex and pixel registers changed per draw;
+- the share "replayable": everything the same except at most 16 vertex and
+  4 pixel registers.
+
+Two more lines give the 24 most-changed vertex and pixel registers, i.e. the
+per-instance registers (matrices, fade, tint) a cached draw would patch. A
+high replayable share in the shadow (21) and G-buffer phases is what steps 4
+and 6 of the build list rely on.
