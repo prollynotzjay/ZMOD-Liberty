@@ -481,6 +481,17 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   };
 
   struct NativeTextureImage;
+  // A shadow batch's further draw with the leader's vertex layout
+  // (gta4_native_shadow_batch_draws): the leader's captured state with its own
+  // stream 0, index buffer, primitive and count. Recorded right after the
+  // leader, with the leader's pipeline, constants and textures.
+  struct NativeBatchDraw {
+    std::shared_ptr<const NativeBufferResource> vertex_buffer;
+    std::shared_ptr<const NativeBufferResource> index_buffer;
+    uint32_t primitive_type = 0;
+    uint32_t index_count = 0;
+  };
+
   struct NativeCommand {
     // User-provided so pool construction does not zero the whole ~3 KB
     // command before running the member initializers below.
@@ -536,6 +547,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     std::shared_ptr<const NativeShaderState> shader_state;
     std::shared_ptr<const NativePipelineState> pipeline_state;
     std::shared_ptr<const NativeBufferResource> index_buffer;
+    std::shared_ptr<const std::vector<NativeBatchDraw>> batch_extras;
     NativeTextureImage* temporal_scene_binding = nullptr;
     // Hash of the texture inputs PrepareFrameTextures compares between draws
     // (used mask; per used stage the pipeline's texture handle, the texture
@@ -1533,6 +1545,8 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   // Index count RecordIndexedPrimitive uses instead of the command's own when
   // consecutive equivalent draws are recorded as one (0: none).
   uint32_t indexed_merge_count_override_ = 0;
+  // Set while RecordIndexedPrimitive records one of a command's batch_extras.
+  const NativeBatchDraw* indexed_extra_ = nullptr;
   void BindNativeVertexBuffer(VkCommandBuffer command_buffer, uint32_t binding, VkBuffer buffer,
                               VkDeviceSize offset);
   bool InitializeShaderCache();
@@ -2078,6 +2092,8 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   // vertex and index buffers swapped (command_capture_mutex_).
   bool producer_batch_capture_ = false;
   std::shared_ptr<NativeCommand> producer_batch_template_;
+  // The next batched shadow draw's further draws (gta4_native_shadow_batch_draws).
+  std::shared_ptr<const std::vector<NativeBatchDraw>> producer_batch_extras_;
   // Replay census (gta4_native_capture_timing, every 8th frame): for each
   // indexed draw, keyed by its index buffer, range, base vertex and its
   // ordinal among equal keys in the frame, what changed since that draw was

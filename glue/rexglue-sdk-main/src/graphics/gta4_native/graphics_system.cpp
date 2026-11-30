@@ -307,6 +307,11 @@ REXCVAR_DEFINE_UINT32(gta4_native_buffer_validation_interval, 4, "GTA IV/Graphic
                       "most once every N frames (1 = every frame). Lock/unlock still marks a "
                       "buffer dirty at once; this only spaces out the check for writes without one")
     .range(1, 8);
+REXCVAR_DEFINE_BOOL(gta4_native_shadow_batch_draws, true, "GTA IV/Graphics/Native Renderer",
+                    "Native draw path mode 5: a shadow batch's draws with the first draw's vertex "
+                    "layout are captured once, as that draw plus their own vertex and index "
+                    "buffers, and recorded with its state (each drawable's draws share their "
+                    "matrices, shaders and state); off captures every draw and its vertex input");
 REXCVAR_DEFINE_BOOL(gta4_native_shadow_batch_reuse, false, "GTA IV/Graphics/Native Renderer",
                     "Native draw path mode 5: capture a shadow batch's first mesh in full and "
                     "copy it for the drawable's other meshes, swapping only their vertex and "
@@ -796,6 +801,9 @@ std::atomic<uint64_t> g_lazy_resolves_skipped{0};
 std::array<std::atomic<uint64_t>, 4> g_materializations{};
 std::atomic<uint64_t> g_materializations_skipped{0};
 std::atomic<uint64_t> g_indexed_draws_merged{0};
+// Shadow batch extras recorded with their leader's state, and those that failed.
+std::atomic<uint64_t> g_batch_extras_recorded{0};
+std::atomic<uint64_t> g_batch_extras_failed{0};
 std::atomic<uint64_t> g_draw_state_kept{0};
 std::atomic<uint64_t> g_resolve_swaps_planned{0}, g_resolve_swaps_fast{0};
 std::atomic<uint64_t> g_present_from_surface{0};
@@ -4570,9 +4578,33 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   const bool batch_reuse = REXCVAR_GET(gta4_native_shadow_batch_reuse) &&
                            REXCVAR_GET(gta4_native_stage_draw_commands);
   producer_batch_template_.reset();
+  producer_batch_extras_.reset();
+  const bool batch_draws = REXCVAR_GET(gta4_native_shadow_batch_draws) && !batch_reuse;
   if (capture_timing) producer_capture_timing_.batch_draws += count;
   for (uint32_t index = 0; index < count; ++index) {
     const ShadowBatchEntry& entry = batch.entries[index];
+    // The draws after this one with its vertex layout ride on its captured
+    // draw: nothing but stream 0, the index buffer, the primitive and the count
+    // differ between a drawable's draws (dirty-or 0 in the verify runs).
+    uint32_t group_end = index + 1;
+    if (batch_draws) {
+      std::shared_ptr<std::vector<NativeBatchDraw>> extras;
+      while (group_end < count && batch.entries[group_end].declaration == entry.declaration &&
+             batch.entries[group_end].stride == entry.stride) {
+        const ShadowBatchEntry& next = batch.entries[group_end];
+        auto vertex_buffer = CaptureBufferResource(next.vertex_buffer);
+        auto index_buffer = CaptureBufferResource(next.index_buffer);
+        if (!vertex_buffer || !index_buffer || !next.index_count) break;
+        if (!extras) extras = std::make_shared<std::vector<NativeBatchDraw>>();
+        extras->push_back({std::move(vertex_buffer), std::move(index_buffer), next.primitive_type,
+                           next.index_count});
+        ++group_end;
+      }
+      if (extras) {
+        producer_batch_extras_ = std::move(extras);
+        if (capture_timing) producer_capture_timing_.batch_clones += group_end - index - 1;
+      }
+    }
     // Batch reuse: a later mesh with the first mesh's vertex layout is the
     // first mesh's captured draw with its own buffers (and draw words). Only
     // while the staging batch has room: a full one is published by process().
@@ -4649,6 +4681,8 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     accepted &= process(&draw, sizeof(draw));
     producer_batch_capture_ = false;
     producer_explicit_input_ = {};
+    producer_batch_extras_.reset();
+    index = group_end - 1;
   }
   return accepted;
 }
@@ -5904,6 +5938,7 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       if (producer_explicit_input_.index_buffer) {
         native_command.index_buffer = CaptureBufferResource(producer_explicit_input_.index_buffer);
       }
+      if (producer_batch_extras_) native_command.batch_extras = std::move(producer_batch_extras_);
       CaptureBulbSource(native_command, device_state);
     } else {
     uint32_t stream_mask = UINT32_MAX;
@@ -8343,7 +8378,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                                   "kept-state=%.1f "
                                   "resolve-swaps=%.1f/%.1f present-from-surface=%.2f "
                                   "materialize draw/clear/rclear/other=%.1f/%.1f/%.1f/%.1f skipped=%.1f "
-                                  "indexed-merged=%.1f",
+                                  "indexed-merged=%.1f batch-extras=%.1f batch-extras-failed=%.1f",
                                   g_invisible_draws_skipped.exchange(0) / 120.0,
                                   g_repeated_clears_skipped.exchange(0) / 120.0,
                                   g_water_reflections_skipped.exchange(0) / 120.0,
@@ -8361,7 +8396,9 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                                   g_materializations[2].exchange(0) / 120.0,
                                   g_materializations[3].exchange(0) / 120.0,
                                   g_materializations_skipped.exchange(0) / 120.0,
-                                  g_indexed_draws_merged.exchange(0) / 120.0);
+                                  g_indexed_draws_merged.exchange(0) / 120.0,
+                                  g_batch_extras_recorded.exchange(0) / 120.0,
+                                  g_batch_extras_failed.exchange(0) / 120.0);
               {
                 std::string a2, a11;
                 for (uint32_t i = 0; i < g_resolve_swap_rejects.size(); ++i) {
@@ -19168,6 +19205,50 @@ bool Gta4NativeGraphicsSystem::EnsureFrameUploadCapacity(
           add_allocation(VkDeviceSize(draw.index_count) * sizeof(uint32_t), alignof(uint32_t));
         }
       }
+      // A shadow batch's extras: stream 0 and the index buffer, as above.
+      if (command.batch_extras) {
+        const auto& stream_state = state.vertex_streams[0];
+        for (const NativeBatchDraw& extra : *command.batch_extras) {
+          const auto& resource = extra.vertex_buffer;
+          if (!persistent_direct_upload && resource && !resource->payload.empty() &&
+              stream_state.stride) {
+            const VertexUploadKey key{resource.get(), declaration_hash, shader_hash, 0,
+                                  stream_state.offset, stream_state.stride};
+            if (pending_vertex_uploads.insert(key).second) {
+              NativePersistentBufferKey persistent_key{};
+              persistent_key.generation = resource->generation;
+              persistent_key.declaration_hash = declaration_hash;
+              persistent_key.shader_hash = shader_hash;
+              persistent_key.stream = 0;
+              persistent_key.stream_offset = stream_state.offset;
+              persistent_key.stride = stream_state.stride;
+              persistent_key.kind = NativePersistentBufferKind::kVertex;
+              if (!persistent_buffers_enabled || !persistent_buffers_.Contains(persistent_key)) {
+                add_allocation(VkDeviceSize(resource->payload.size()),
+                               kNativePersistentBufferAlignment);
+              }
+            }
+          }
+          if (!extra.index_buffer) continue;
+          const bool extra_index32 = (extra.index_buffer->flags & kIndex32Flag) != 0;
+          if (!persistent_direct_upload && pending_index_uploads.insert({extra.index_buffer.get(), extra_index32}).second) {
+            NativePersistentBufferKey persistent_key{};
+            persistent_key.generation = extra.index_buffer->generation;
+            persistent_key.kind = extra_index32 ? NativePersistentBufferKind::kIndex32
+                                                : NativePersistentBufferKind::kIndex16;
+            if (!persistent_buffers_enabled || !persistent_buffers_.Contains(persistent_key)) {
+              add_allocation(VkDeviceSize(extra.index_buffer->payload.size()),
+                             kNativePersistentBufferAlignment);
+            }
+          }
+          const VkPrimitiveTopology extra_topology = ConvertPrimitiveTopology(extra.primitive_type);
+          if (extra_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+              extra_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+              extra_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+            add_allocation(VkDeviceSize(extra.index_count) * sizeof(uint32_t), alignof(uint32_t));
+          }
+        }
+      }
     }
   }
 
@@ -19413,6 +19494,50 @@ bool Gta4NativeGraphicsSystem::EnsureFrameUploadCapacityFast(
             topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
             topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
           add_allocation(VkDeviceSize(draw.index_count) * sizeof(uint32_t), alignof(uint32_t));
+        }
+      }
+      // A shadow batch's extras: stream 0 and the index buffer, as above.
+      if (command.batch_extras) {
+        const auto& stream_state = state.vertex_streams[0];
+        for (const NativeBatchDraw& extra : *command.batch_extras) {
+          const auto& resource = extra.vertex_buffer;
+          if (!persistent_direct_upload && resource && !resource->payload.empty() &&
+              stream_state.stride) {
+            const CapacityVertexKey key{resource.get(), declaration_hash, shader_hash, 0,
+                                  stream_state.offset, stream_state.stride};
+            if (pending_vertex_uploads.Insert(key)) {
+              NativePersistentBufferKey persistent_key{};
+              persistent_key.generation = resource->generation;
+              persistent_key.declaration_hash = declaration_hash;
+              persistent_key.shader_hash = shader_hash;
+              persistent_key.stream = 0;
+              persistent_key.stream_offset = stream_state.offset;
+              persistent_key.stride = stream_state.stride;
+              persistent_key.kind = NativePersistentBufferKind::kVertex;
+              if (!persistent_buffers_enabled || !persistent_buffers_.Contains(persistent_key)) {
+                add_allocation(VkDeviceSize(resource->payload.size()),
+                               kNativePersistentBufferAlignment);
+              }
+            }
+          }
+          if (!extra.index_buffer) continue;
+          const bool extra_index32 = (extra.index_buffer->flags & kIndex32Flag) != 0;
+          if (!persistent_direct_upload && pending_index_uploads.Insert(CapacityIndexKey{extra.index_buffer.get(), extra_index32})) {
+            NativePersistentBufferKey persistent_key{};
+            persistent_key.generation = extra.index_buffer->generation;
+            persistent_key.kind = extra_index32 ? NativePersistentBufferKind::kIndex32
+                                                : NativePersistentBufferKind::kIndex16;
+            if (!persistent_buffers_enabled || !persistent_buffers_.Contains(persistent_key)) {
+              add_allocation(VkDeviceSize(extra.index_buffer->payload.size()),
+                             kNativePersistentBufferAlignment);
+            }
+          }
+          const VkPrimitiveTopology extra_topology = ConvertPrimitiveTopology(extra.primitive_type);
+          if (extra_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+              extra_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+              extra_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+            add_allocation(VkDeviceSize(extra.index_count) * sizeof(uint32_t), alignof(uint32_t));
+          }
         }
       }
     }
@@ -25964,32 +26089,46 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
                                                       const NativeRenderingTarget& target,
                                                       NativeFrameResources& resources) {
   const profile::CpuScope profile_scope(profile::CpuOp::kIndexed);
+  // A batch extra draws its own stream 0 and indices with the leader's state.
+  const NativeBatchDraw* const extra = indexed_extra_;
+  const std::shared_ptr<const NativeBufferResource>& draw_index_buffer =
+      extra ? extra->index_buffer : command.index_buffer;
+  const auto draw_vertex_buffer =
+      [&](uint32_t stream) -> const std::shared_ptr<const NativeBufferResource>& {
+    return extra && stream == 0 ? extra->vertex_buffer : command.vertex_buffers[stream];
+  };
 
-  auto fail = [&command, &target](const char* reason) {
+  auto fail = [&command, &target, &draw_index_buffer](const char* reason) {
     static std::atomic<uint64_t> failure_count{0};
     const uint64_t count = NextNativeTraceDiagnosticCount(failure_count);
     if (count <= 24 || !(count % 1024)) {
       REXLOG_WARN(
           "gta4-native-diag: draw-indexed failure #{} reason={} snapshot={} index={} "
           "pipeline-state={} target={}x{} presenter={}",
-          count, reason, command.device_snapshot.size(), command.index_buffer ? "yes" : "no",
+          count, reason, command.device_snapshot.size(), draw_index_buffer ? "yes" : "no",
           command.pipeline_state ? "yes" : "no", target.width, target.height,
           target.uses_presenter);
     }
     return false;
   };
 
-  if (!command.pipeline_state || !command.index_buffer || !command.shader_state) {
+  if (!command.pipeline_state || !draw_index_buffer || !command.shader_state) {
     return fail("command-state-or-index");
   }
   DrawIndexedPrimitiveCommand draw{};
   std::memcpy(&draw, command.bytes.data(), sizeof(draw));
   if (indexed_merge_count_override_) draw.index_count = indexed_merge_count_override_;
+  if (extra) {
+    draw.primitive_type = extra->primitive_type;
+    draw.index_count = extra->index_count;
+    draw.start_index = 0;
+    draw.base_vertex = 0;
+  }
   if (!draw.index_count) {
     return fail("zero-index-count");
   }
 
-  const bool index32 = (command.index_buffer->flags & kIndex32Flag) != 0;
+  const bool index32 = (draw_index_buffer->flags & kIndex32Flag) != 0;
   const VkPrimitiveTopology topology = ConvertPrimitiveTopology(draw.primitive_type);
   const bool strip = topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
                      topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
@@ -26021,7 +26160,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
       continue;
     }
     const auto& stream_state = command.pipeline_state->vertex_streams[stream];
-    const auto& resource = command.vertex_buffers[stream];
+    const auto& resource = draw_vertex_buffer(stream);
     if (!stream_state.stride || !resource || stream_state.offset >= resource->payload.size()) {
       static std::atomic<uint64_t> stream_rejection_count{0};
       const uint64_t count = NextNativeTraceDiagnosticCount(stream_rejection_count);
@@ -26049,20 +26188,20 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
   const uint64_t element_size = index32 ? sizeof(uint32_t) : sizeof(uint16_t);
   const uint64_t index_end = uint64_t(draw.start_index) + uint64_t(draw.index_count);
   const uint64_t required_size = index_end * element_size;
-  if (required_size > command.index_buffer->payload.size()) {
+  if (required_size > draw_index_buffer->payload.size()) {
     return fail("index-bounds");
   }
   NativeUploadAllocation index_allocation;
   if (draw.primitive_type == uint32_t(xenos::PrimitiveType::kTriangleFan)) {
-    auto& host = index32 ? command.index_buffer->host_index32_payload
-                         : command.index_buffer->host_index16_payload;
+    auto& host = index32 ? draw_index_buffer->host_index32_payload
+                         : draw_index_buffer->host_index16_payload;
     if (host.empty()) {
-      host.resize(command.index_buffer->payload.size());
-      CopyGuestIndicesToHost(host.data(), command.index_buffer->payload.data(), host.size(), index32);
+      host.resize(draw_index_buffer->payload.size());
+      CopyGuestIndicesToHost(host.data(), draw_index_buffer->payload.data(), host.size(), index32);
     }
     // The original fan is a CPU input, not a second GPU index buffer.
     index_allocation.host_data = host.data();
-  } else if (!UploadBufferResource(command.index_buffer, command_buffer, true, index32, nullptr, 0,
+  } else if (!UploadBufferResource(draw_index_buffer, command_buffer, true, index32, nullptr, 0,
                                    resources, index_allocation)) {
     return fail("index-upload");
   }
@@ -26079,14 +26218,14 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
   if (draw.primitive_type == uint32_t(xenos::PrimitiveType::kTriangleFan)) {
     const NativeTriangleFanKey fan_key{draw.start_index, draw.index_count,
         draw.primitive_restart_index, index32, guest_restart_enabled};
-    const auto& source = index32 ? command.index_buffer->host_index32_payload
-                                : command.index_buffer->host_index16_payload;
-    fan_indices = command.index_buffer->triangle_fan_cache.Get(
+    const auto& source = index32 ? draw_index_buffer->host_index32_payload
+                                : draw_index_buffer->host_index16_payload;
+    fan_indices = draw_index_buffer->triangle_fan_cache.Get(
         source, fan_key, xenos::kVertexIndexMask);
     if (!fan_indices) return fail("triangle-fan-index-range");
     if (fan_indices->empty()) return true; // No complete primitive, not a failed draw.
     NativePersistentBufferKey key{};
-    key.generation = command.index_buffer->generation;
+    key.generation = draw_index_buffer->generation;
     key.kind = index32 ? NativePersistentBufferKind::kTriangleFan32
                        : NativePersistentBufferKind::kTriangleFan16;
     key.stream_offset = draw.start_index;
@@ -26095,7 +26234,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
     key.shader_hash = xenos::kVertexIndexMask;
     NativeUploadAllocation fan_allocation{};
     const bool mapped_backend = vulkan_provider->vulkan_device()->properties().driverID == VK_DRIVER_ID_MOLTENVK;
-    if (!mapped_backend || !GetOrCreatePersistentBuffer(command_buffer, command.index_buffer,
+    if (!mapped_backend || !GetOrCreatePersistentBuffer(command_buffer, draw_index_buffer,
         key, fan_indices->data(), VkDeviceSize(fan_indices->size()), NativeUploadKind::kIndex,
         fan_allocation)) {
       if (!AllocateUpload(fan_indices->size(), size_t(element_size), fan_allocation,
@@ -26179,7 +26318,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
     ++g_vertex_cache_draws[order_independent ? 1 : 0];
     g_vertex_cache_indices[order_independent ? 1 : 0] += host_index_count;
     if (order_independent) {
-      auto& ranges = command.index_buffer->vertex_cache_ranges;
+      auto& ranges = draw_index_buffer->vertex_cache_ranges;
       const uint64_t range_key = uint64_t(draw.start_index) << 32 | draw.index_count;
       auto found = ranges.find(range_key);
       if (found == ranges.end()) {
@@ -26197,7 +26336,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
               : nullptr;
       if (reordered) {
         NativePersistentBufferKey key{};
-        key.generation = command.index_buffer->generation;
+        key.generation = draw_index_buffer->generation;
         key.kind = index32 ? NativePersistentBufferKind::kVertexCacheIndex32
                            : NativePersistentBufferKind::kVertexCacheIndex16;
         key.stream_offset = draw.start_index;
@@ -26215,12 +26354,12 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
           reordered_allocation.buffer = entry.buffer;
           reordered_allocation.offset = entry.offset;
           reordered_ready = true;
-        } else if (GetOrCreatePersistentBuffer(command_buffer, command.index_buffer, key,
+        } else if (GetOrCreatePersistentBuffer(command_buffer, draw_index_buffer, key,
                                                reordered->data(), VkDeviceSize(reordered->size()),
                                                NativeUploadKind::kIndex, reordered_allocation)) {
           // Both the hit and the insertion leave the owner's memo on this key.
-          range.persistent_entry = command.index_buffer->persistent_memo_entry;
-          range.persistent_epoch = command.index_buffer->persistent_memo_epoch;
+          range.persistent_entry = draw_index_buffer->persistent_memo_entry;
+          range.persistent_epoch = draw_index_buffer->persistent_memo_epoch;
           reordered_ready = true;
         }
         if (reordered_ready) {
@@ -26289,7 +26428,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
         continue;
       }
       const auto& stream_state = command.pipeline_state->vertex_streams[stream];
-      const auto& resource = command.vertex_buffers[stream];
+      const auto& resource = draw_vertex_buffer(stream);
       const int64_t first_vertex = int64_t(minimum_index) + int64_t(draw.base_vertex);
       const int64_t last_vertex = int64_t(maximum_index) + int64_t(draw.base_vertex);
       const int64_t byte_begin =
@@ -26363,7 +26502,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
           "inputs=[{}] index-handle={:08X} index-flags={:08X} index32={} base={} start={} "
           "count={} range={}..{} {}",
           count, vertex_range_invalid, declaration ? declaration->handle : 0, vertex_shader_hash,
-          shader_inputs_summary, command.index_buffer->handle, command.index_buffer->flags, index32,
+          shader_inputs_summary, draw_index_buffer->handle, draw_index_buffer->flags, index32,
           draw.base_vertex, draw.start_index, draw.index_count, minimum_index, maximum_index,
           stream_summary);
       if (log_gbuffer_geometry && declaration) {
@@ -26389,7 +26528,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
             vertex_shader_hash == 0x43005295B40E2DB6ull;
         if (capture_complete_gbuffer_geometry && position_element &&
             position_element->stream < command.vertex_buffers.size() &&
-            command.vertex_buffers[position_element->stream]) {
+            draw_vertex_buffer(position_element->stream)) {
           static std::mutex gbuffer_geometry_artifact_mutex;
           static std::unordered_set<uint64_t> captured_gbuffer_geometry_shaders;
           std::lock_guard artifact_lock(gbuffer_geometry_artifact_mutex);
@@ -26397,7 +26536,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
             const auto& position_stream =
                 command.pipeline_state->vertex_streams[position_element->stream];
             const NativeBufferResource& position_resource =
-                *command.vertex_buffers[position_element->stream];
+                *draw_vertex_buffer(position_element->stream);
             const std::string artifact_prefix = fmt::format(
                 "/tmp/gta4-gbuffer-frame{}-cmd{}-vs{:016X}", diagnostic_submitted_frame_,
                 diagnostic_command_index_, vertex_shader_hash);
@@ -26416,8 +26555,8 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
             const bool vertex_written = write_artifact(
                 vertex_path, position_resource.payload.data(), position_resource.payload.size());
             const bool guest_index_written =
-                write_artifact(index_guest_path, command.index_buffer->payload.data(),
-                               command.index_buffer->payload.size());
+                write_artifact(index_guest_path, draw_index_buffer->payload.data(),
+                               draw_index_buffer->payload.size());
             const bool host_index_written =
                 write_artifact(index_host_path, selected_index_bytes,
                                size_t(host_index_count) * size_t(element_size));
@@ -26446,7 +26585,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
                 position_element->type,
                 GetFloat32VertexElementComponentCount(position_element->type),
                 position_stream.offset, position_stream.stride, position_resource.payload.size(),
-                command.index_buffer->payload.size(),
+                draw_index_buffer->payload.size(),
                 size_t(host_index_count) * size_t(element_size), command.device_snapshot.size(),
                 vertex_path, index_guest_path, index_host_path, snapshot_path);
           }
@@ -26459,13 +26598,13 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
           indexed_positions += fmt::format("{}i{}=v{}[", indexed_positions.empty() ? "" : ";",
                                            prefix_index, vertex_index);
           if (!position_element || position_element->stream >= command.vertex_buffers.size() ||
-              !command.vertex_buffers[position_element->stream]) {
+              !draw_vertex_buffer(position_element->stream)) {
             indexed_positions += "missing";
           } else {
             const auto& position_stream =
                 command.pipeline_state->vertex_streams[position_element->stream];
             const NativeBufferResource& position_resource =
-                *command.vertex_buffers[position_element->stream];
+                *draw_vertex_buffer(position_element->stream);
             const int64_t adjusted_vertex = int64_t(vertex_index) + int64_t(draw.base_vertex);
             const uint32_t component_count =
                 GetFloat32VertexElementComponentCount(position_element->type);
@@ -26594,7 +26733,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
     for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
       if (!required_streams[stream]) continue;
       const auto& stream_state = command.pipeline_state->vertex_streams[stream];
-      const auto& resource = command.vertex_buffers[stream];
+      const auto& resource = draw_vertex_buffer(stream);
       if (!stream_state.stride || !resource) continue;
       const int64_t vertices =
           (int64_t(resource->payload.size()) - int64_t(stream_state.offset)) / stream_state.stride;
@@ -32981,7 +33120,8 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     }
     const NativeCommand& queued_command = current_frame_[command_index];
     // Optional small-draw culling in the water reflection and shadow passes.
-    if ((water_reflection_min_indices || shadow_min_indices) &&
+    // (A shadow batch's leader is kept: its extras are culled one by one.)
+    if ((water_reflection_min_indices || shadow_min_indices) && !queued_command.batch_extras &&
         queued_command.type == CommandType::kDrawIndexedPrimitive &&
         queued_command.bytes.size() >= sizeof(DrawIndexedPrimitiveCommand)) {
       DrawIndexedPrimitiveCommand draw{};
@@ -37763,6 +37903,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       size_t merged_count = 1;
       uint32_t merged_indices = 0;
       if (REXCVAR_GET(gta4_native_merge_indexed_draws) && &command == &queued_command &&
+          !command.batch_extras &&
           !diagnostic_frame && !legacy_diagnostics && !command.fire_trace && !command.bulb_trace &&
           !command.phone_trace && !command.tv_trace && !command.temporal_scene_binding &&
           !command.temporal_instance && command.pipeline_state && command.shader_state &&
@@ -37777,6 +37918,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
                ++next) {
             const NativeCommand& other = current_frame_[next];
             if (other.type != CommandType::kDrawIndexedPrimitive || other.fire_trace ||
+                other.batch_extras ||
                 other.bulb_trace || other.phone_trace || other.tv_trace ||
                 other.temporal_scene_binding || other.temporal_instance ||
                 other.pipeline_state != command.pipeline_state ||
@@ -37815,6 +37957,24 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       command_recorded = RecordIndexedPrimitive(command_buffer, command, target.width,
                                                 target.height, target, resources);
       indexed_merge_count_override_ = 0;
+      if (command_recorded && command.batch_extras) {
+        const bool cull_small_extras =
+            shadow_min_indices &&
+            performance_range_for_command(command) == performance::GpuRange::kRetailWarpShadow;
+        for (const NativeBatchDraw& extra : *command.batch_extras) {
+          if (cull_small_extras && extra.index_count < shadow_min_indices) {
+            g_shadow_draws_culled.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+          indexed_extra_ = &extra;
+          if (!RecordIndexedPrimitive(command_buffer, command, target.width, target.height,
+                                      target, resources)) {
+            g_batch_extras_failed.fetch_add(1, std::memory_order_relaxed);
+          }
+          indexed_extra_ = nullptr;
+        }
+        g_batch_extras_recorded.fetch_add(command.batch_extras->size(), std::memory_order_relaxed);
+      }
       if (merged_count > 1) {
         if (command_recorded) {
           merged_up_until = command_index + merged_count;
