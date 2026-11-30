@@ -536,3 +536,26 @@ Fixed in the next build: the key includes the phase, a register counts as "set f
 - The 48-line diagnostic was used up before the log's first rotated file.
 
 Fixed in the next build: the skip goes by the executing list's retail phase (17 = water, 19 = environment), which the draw-list hook now always decodes. The diagnostics log every 10 s.
+
+## Level B, first pieces (2026-11-30, after run 29)
+
+**Run 29's replay census.**
+- When a mesh is drawn again in its phase:
+  - shaders, textures and the vertex buffer are the same 98-100% of the time;
+  - the fixed state differs only in the clip planes (bytes 24-39), which follow the camera every frame;
+  - only 0.6-6 vertex and 0.6-5 pixel registers are set for the draw itself, mostly c0-c11 (the matrices), the same registers in both stages.
+- So a cached draw needs one full setup per mesh, then a patch of a few registers and of the per-frame values.
+
+**1. Shadow batch reuse** (`gta4_native_shadow_batch_reuse`, on).
+- A mode 5 batch is one drawable's meshes: same matrices, shaders and state.
+- The first mesh is captured in full and kept. Each later mesh with the same vertex layout becomes a copy of it, with its own vertex buffer, index buffer and draw words, staged without its vertex input commands or a capture.
+- Expected: of ~4.4 meshes per batch, ~3.4 skip a ~5.8 µs capture, so ~80-100 ms/s less at run 29's 20-29k shadow meshes/s.
+- `gta4-native-capture-timing` reports batch meshes/s and the share reused.
+
+**2. Material cache, verify mode** (`gta4_native_material_cache` = 1, on in Debug Log runs).
+- On every 8th frame each material evaluation's change to the guest device (its entry versus its draw) is recorded per key.
+- The next evaluation of the same key is checked against a replay of that change. `gta4-material-cache` lines give, per phase:
+  - the share a replay reproduces exactly;
+  - where it differs (vs/ps registers, render state, dirty masks);
+  - whether the command sequence and draw count match.
+- If the exact share is high, mode 2 (on) skips the game's material setup and replays the recorded change plus its state commands. That removes the ~12.5 µs per material call (~225-255 ms/s in the G-buffer).
