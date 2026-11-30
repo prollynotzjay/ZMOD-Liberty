@@ -3567,8 +3567,42 @@ bool gta4::SkipReflectionGeometry() {
 }
 
 namespace {
+// Material cache, verify mode (gta4_native_material_cache = 1; docs/
+// NATIVE_DRAW_PATH_PLAN.md, level B): on every 8th frame each material
+// evaluation's effect on the guest device (the words it changes between its
+// entry and its draw) is recorded per (material, model, mesh, LOD, phase,
+// override shader, technique), and the next evaluation of the same key is
+// checked against a replay of the recorded change. Says whether skipping the
+// game's material setup and replaying its device change would draw the same.
+REXCVAR_DEFINE_UINT32(gta4_native_material_cache, 0, "GTA IV/Graphics/Native Renderer",
+                      "Material cache (level B). 0 = off; 1 = verify: log whether replaying a "
+                      "material's recorded device change would reproduce its next draw "
+                      "(every 8th frame, Debug Log runs)")
+    .range(0, 1);
+
+namespace material_cache {
+constexpr uint32_t kWords = rex::graphics::gta4_native::kGuestDeviceSize / 4;
+constexpr uint32_t kDirtyWords = 10;  // device +0..+40: the five dirty masks
+constexpr uint32_t kVertexConstantsBegin = 0x780 / 4, kVertexConstantsEnd = 0x1780 / 4;
+constexpr uint32_t kPixelConstantsBegin = 0x1780 / 4, kPixelConstantsEnd = 0x2580 / 4;
+
+struct Probe {
+  bool active = false;
+  bool snapped = false;
+  uint32_t device = 0;
+  uint32_t draws = 0;
+  uint64_t command_sequence = 0;
+  std::vector<uint32_t> entry, at_draw;
+  void Note(uint32_t type) {
+    command_sequence = (command_sequence ^ type) * 0x100000001B3ull;
+  }
+};
+thread_local Probe probe;
+}  // namespace material_cache
+
 template <typename Command>
 bool SubmitNativeCommand(const Command& command) {
+  if (material_cache::probe.active) material_cache::probe.Note(uint32_t(command.header.type));
   uint32_t help_device = 0;
   if constexpr (requires { command.device; }) help_device = command.device;
   if (CaptureNativeCommand(command)) {
@@ -4755,14 +4789,215 @@ class MaterialEvalCensus {
 };
 }  // namespace
 
+namespace material_cache {
+struct Record {
+  uint64_t command_sequence = 0;
+  uint32_t draws = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> words;  // device word index, value
+  std::array<uint32_t, kDirtyWords> dirty_set{};    // bits the evaluation set
+};
+struct Phase {
+  uint64_t evals = 0, first = 0, exact = 0, sequence = 0, draw_count = 0, no_draw = 0;
+  uint64_t vertex = 0, pixel = 0, other = 0, dirty = 0, words = 0, mismatched_words = 0;
+};
+std::mutex mutex;
+std::unordered_map<uint64_t, Record> records;
+std::array<Phase, 41> phases{};
+std::unordered_map<uint32_t, uint64_t> mismatch_words;  // word index -> count
+uint64_t window_begin = 0;
+
+const char* Area(uint32_t word) {
+  if (word < kDirtyWords) return "dirty";
+  if (word >= kVertexConstantsBegin && word < kVertexConstantsEnd) return "vs";
+  if (word >= kPixelConstantsBegin && word < kPixelConstantsEnd) return "ps";
+  return "state";
+}
+
+void Verify(uint64_t key, uint32_t phase_index) {
+  Probe& p = probe;
+  std::lock_guard lock(mutex);
+  Phase& phase = phases[std::min<uint32_t>(phase_index, 40)];
+  ++phase.evals;
+  if (!p.snapped) {
+    ++phase.no_draw;
+    return;
+  }
+  Record current;
+  current.command_sequence = p.command_sequence;
+  current.draws = p.draws;
+  for (uint32_t word = 0; word < kWords; ++word) {
+    if (p.entry[word] == p.at_draw[word]) continue;
+    if (word < kDirtyWords) {
+      current.dirty_set[word] = p.at_draw[word] & ~p.entry[word];
+      continue;
+    }
+    current.words.emplace_back(word, p.at_draw[word]);
+  }
+  phase.words += current.words.size();
+  auto found = records.find(key);
+  if (found == records.end()) {
+    ++phase.first;
+  } else {
+    const Record& last = found->second;
+    bool vertex = false, pixel = false, other = false, dirty = false;
+    uint64_t mismatched = 0;
+    // A replay writes last's words over this entry: compare with the draw.
+    // (replayed[word] == stamp marks the words last wrote, value in slot.)
+    static std::vector<uint32_t> replayed(kWords, 0), replayed_value(kWords, 0);
+    static uint32_t stamp = 0;
+    if (++stamp == 0) {
+      std::fill(replayed.begin(), replayed.end(), 0);
+      stamp = 1;
+    }
+    for (const auto& [word, value] : last.words) {
+      replayed[word] = stamp;
+      replayed_value[word] = value;
+    }
+    for (uint32_t word = kDirtyWords; word < kWords; ++word) {
+      const uint32_t predicted = replayed[word] == stamp ? replayed_value[word] : p.entry[word];
+      if (predicted == p.at_draw[word]) continue;
+      ++mismatched;
+      ++mismatch_words[word];
+      if (word >= kVertexConstantsBegin && word < kVertexConstantsEnd) vertex = true;
+      else if (word >= kPixelConstantsBegin && word < kPixelConstantsEnd) pixel = true;
+      else other = true;
+    }
+    for (uint32_t word = 0; word < kDirtyWords; ++word) {
+      if ((p.entry[word] | last.dirty_set[word]) != p.at_draw[word]) {
+        dirty = true;
+        ++mismatch_words[word];
+      }
+    }
+    const bool sequence = last.command_sequence == current.command_sequence;
+    const bool draw_count = last.draws == current.draws;
+    phase.vertex += vertex;
+    phase.pixel += pixel;
+    phase.other += other;
+    phase.dirty += dirty;
+    phase.sequence += sequence;
+    phase.draw_count += draw_count;
+    phase.mismatched_words += mismatched;
+    phase.exact += !vertex && !pixel && !other && !dirty && sequence && draw_count;
+  }
+  if (records.size() > 16384) records.clear();
+  records[key] = std::move(current);
+
+  const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+  const uint64_t frequency = rex::chrono::Clock::QueryHostTickFrequency();
+  if (!window_begin) window_begin = now;
+  if (!frequency || now - window_begin < frequency * 10) return;
+  window_begin = now;
+  const auto percent = [](uint64_t part, uint64_t whole) {
+    return whole ? 100.0 * double(part) / double(whole) : 0.0;
+  };
+  for (uint32_t index = 0; index < phases.size(); ++index) {
+    Phase& ph = phases[index];
+    if (!ph.evals) continue;
+    const uint64_t seen = ph.evals - ph.first - ph.no_draw;
+    REXLOG_INFO("gta4-material-cache: phase={} sampled-evals={} no-draw={:.0f}% first-sight={:.0f}% "
+                "| of seen again: replay exact={:.0f}% | mismatch vs={:.0f}% ps={:.0f}% "
+                "state={:.0f}% dirty={:.0f}% | same commands={:.0f}% same draw count={:.0f}% "
+                "| words written/eval={:.1f} mismatched/eval={:.2f}",
+                index == 40 ? -1 : int(index), ph.evals, percent(ph.no_draw, ph.evals),
+                percent(ph.first, ph.evals), percent(ph.exact, seen), percent(ph.vertex, seen),
+                percent(ph.pixel, seen), percent(ph.other, seen), percent(ph.dirty, seen),
+                percent(ph.sequence, seen), percent(ph.draw_count, seen),
+                double(ph.words) / double(std::max<uint64_t>(1, ph.evals - ph.no_draw)),
+                seen ? double(ph.mismatched_words) / double(seen) : 0.0);
+    ph = {};
+  }
+  std::vector<std::pair<uint64_t, uint32_t>> top;
+  for (const auto& [word, count] : mismatch_words) top.emplace_back(count, word);
+  std::sort(top.rbegin(), top.rend());
+  if (top.size() > 32) top.resize(32);
+  std::string line;
+  for (const auto& [count, word] : top) {
+    const char* area = Area(word);
+    uint32_t index = word;
+    if (word >= kVertexConstantsBegin && word < kVertexConstantsEnd)
+      index = (word - kVertexConstantsBegin) / 4;  // register
+    else if (word >= kPixelConstantsBegin && word < kPixelConstantsEnd)
+      index = (word - kPixelConstantsBegin) / 4;
+    else
+      index = word * 4;  // byte offset
+    line += fmt::format(" {}{}{}:{}", area, area[0] == 's' && area[1] == 't' ? "+" : "",
+                        index, count);
+  }
+  REXLOG_INFO("gta4-material-cache: most-mismatched (vs/ps register, state/dirty byte):{}", line);
+  mismatch_words.clear();
+}
+
+// One sampled material evaluation (outermost only).
+class Scope {
+ public:
+  Scope(uint8_t* base, uint64_t key) {
+    if (depth_++ || probe.active) return;
+    if (REXCVAR_GET(gta4_native_material_cache) != 1) return;
+    if ((reflection_skip::frame.load(std::memory_order_relaxed) & 7) != 0) return;
+    const uint32_t device = LoadU32(base, kDeferredDeviceGlobal);
+    if (!device) return;
+    base_ = base;
+    key_ = key;
+    phase_ = rex::graphics::gta4_native::CurrentRetailPhase();
+    probe.active = true;
+    probe.snapped = false;
+    probe.device = device;
+    probe.draws = 0;
+    probe.command_sequence = 0;
+    probe.entry.resize(kWords);
+    std::memcpy(probe.entry.data(), base + device, kWords * sizeof(uint32_t));
+    owner_ = true;
+  }
+  ~Scope() {
+    --depth_;
+    if (!owner_) return;
+    Verify(key_, phase_);
+    probe.active = false;
+  }
+  Scope(const Scope&) = delete;
+  Scope& operator=(const Scope&) = delete;
+
+ private:
+  static inline thread_local uint32_t depth_ = 0;
+  bool owner_ = false;
+  uint8_t* base_ = nullptr;
+  uint64_t key_ = 0;
+  uint32_t phase_ = UINT32_MAX;
+};
+
+uint64_t Key(uint8_t* base, uint32_t kind, uint32_t material, uint32_t model, uint32_t index,
+             uint32_t lod) {
+  uint64_t key = XXH3_64bits_withSeed(&material, 4, kind);
+  key = XXH3_64bits_withSeed(&model, 4, key);
+  key = XXH3_64bits_withSeed(&index, 4, key);
+  key = XXH3_64bits_withSeed(&lod, 4, key);
+  const uint32_t phase = rex::graphics::gta4_native::CurrentRetailPhase();
+  const uint32_t override_shader = LoadU32(base, gta4::draw_census::kOverrideShaderGlobal);
+  const uint32_t technique = LoadU32(base, kActiveDeferredTechniqueGlobal);
+  key = XXH3_64bits_withSeed(&phase, 4, key);
+  key = XXH3_64bits_withSeed(&override_shader, 4, key);
+  return XXH3_64bits_withSeed(&technique, 4, key);
+}
+}  // namespace material_cache
+
 extern "C" void sub_828C66E8(PPCContext& ctx, uint8_t* base) {
   if (gta4::SkipReflectionGeometry()) return;
+  // r3 material, r4 model, r5 mesh index, r6 pose, r7 LOD.
+  material_cache::Scope cache_scope(
+      base, REXCVAR_GET(gta4_native_material_cache)
+                ? material_cache::Key(base, 1, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r7.u32)
+                : 0);
   MaterialEvalCensus census(1, ctx);
   __imp__sub_828C66E8(ctx, base);
 }
 
 extern "C" void sub_828C6620(PPCContext& ctx, uint8_t* base) {
   if (gta4::SkipReflectionGeometry()) return;
+  // r3 material, r4 model, r5 mesh index, r6 LOD.
+  material_cache::Scope cache_scope(
+      base, REXCVAR_GET(gta4_native_material_cache)
+                ? material_cache::Key(base, 0, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32)
+                : 0);
   MaterialEvalCensus census(0, ctx);
   ScopedFireMaterial fire_scope(ctx, base);
   TraceKnownOffscreenTransformTransition("offscreen-transition-material-list-render", ctx, base,
@@ -7447,6 +7682,13 @@ extern "C" void sub_82A3E348(PPCContext& ctx, uint8_t* base) {
           LoadU32(base, device + kReplayVertexTransformConstantsOffset + index * sizeof(uint32_t));
     }
     shader_bindings = CaptureNativeShaderBindings(device);
+  }
+  if (material_cache::probe.active && device == material_cache::probe.device &&
+      material_cache::probe.draws++ == 0) {
+    material_cache::probe.at_draw.resize(material_cache::kWords);
+    std::memcpy(material_cache::probe.at_draw.data(), base + device,
+                material_cache::kWords * sizeof(uint32_t));
+    material_cache::probe.snapped = true;
   }
   command.dirty_state = ConsumeNativeDrawDirtyState(base, device);
 

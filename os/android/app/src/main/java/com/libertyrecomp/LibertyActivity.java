@@ -422,6 +422,9 @@ public class LibertyActivity extends SDLActivity {
             // Where each title command's capture time goes.
             arguments.removeIf(a -> a.startsWith("--gta4_native_capture_timing="));
             arguments.add("--gta4_native_capture_timing=true");
+            // Level B material cache, verify mode (logs only, every 8th frame).
+            arguments.removeIf(a -> a.startsWith("--gta4_native_material_cache="));
+            arguments.add("--gta4_native_material_cache=1");
             mDebugLogFile = DebugLog.start(dataRoot);
         }
         if (!diagnosticsSet) {
