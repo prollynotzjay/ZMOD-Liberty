@@ -813,6 +813,10 @@ std::atomic<uint64_t> g_batch_extras_failed{0};
 // Appended shadow drawables the render worker made commands of, and failures.
 std::atomic<uint64_t> g_batch_segments_expanded{0};
 std::atomic<uint64_t> g_batch_segments_failed{0};
+// Why a shadow batch was not appended: state besides constants changed, a
+// mesh's vertex layout differs, a leader existed but something else
+// (staging, device, lighting, cap) did not match, no leader at all.
+std::array<std::atomic<uint64_t>, 4> g_batch_segment_rejects{};
 std::atomic<uint64_t> g_draw_state_kept{0};
 std::atomic<uint64_t> g_resolve_swaps_planned{0}, g_resolve_swaps_fast{0};
 std::atomic<uint64_t> g_present_from_surface{0};
@@ -4621,26 +4625,42 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
       std::memcmp(&batch.lighting, &producer_batch_leader_lighting_, sizeof(batch.lighting)) == 0 &&
       (!producer_batch_leader_->batch_segments ||
        producer_batch_leader_->batch_segments->size() < kMaximumBatchSegments)) {
-    // Only c0-c15 (vertex constant groups 0-3, the mask's top bits) and the
-    // meshes' own vertex input may have changed since the leader.
+    // Only constants (any vertex or pixel group; run 35 had none appended
+    // with c0-c15 alone: each entity also sets its fade and ambient globals)
+    // and the meshes' own vertex input may have changed since the leader.
     const auto& words = batch.dirty_state.words;
-    bool appendable = !(uint64_t(words[0]) & ~uint64_t(0xF000000000000000ull)) && !words[1] &&
+    bool appendable = !(uint64_t(words[1]) & 0xFFull) &&
                       !(uint64_t(words[2]) & ~uint64_t(0x00080000)) &&
                       !(uint64_t(words[3]) & ~uint64_t(0x1)) && !words[4];
+    if (!appendable) g_batch_segment_rejects[0].fetch_add(1, std::memory_order_relaxed);
     for (uint32_t index = 0; appendable && index < count; ++index) {
       appendable = batch.entries[index].declaration == producer_batch_leader_declaration_ &&
                    batch.entries[index].stride == producer_batch_leader_stride_ &&
                    batch.entries[index].index_count;
+      if (!appendable) g_batch_segment_rejects[1].fetch_add(1, std::memory_order_relaxed);
     }
     const uint8_t* device_memory =
         appendable ? memory_->TranslateVirtual<const uint8_t*>(batch.device) : nullptr;
     if (device_memory) {
       NativeBatchSegment segment;
-      std::memcpy(segment.vertex_constants.data(), device_memory + kVertexConstantsOffset,
-                  segment.vertex_constants.size());
+      static const bool dirty_layout_valid =
+          ValidateDirtyStateLayout(NativeConstantDirtyLayout()).valid();
+      DirtyStateDelta& dirty_delta = producer_dirty_delta_;
+      BuildDirtyStateDeltaUnchecked(batch.dirty_state.words, NativeConstantDirtyLayout(),
+                                    dirty_delta, producer_dirty_scratch_);
+      const std::span<const uint8_t> device_state(device_memory, kGuestDeviceSize);
+      const bool constants_captured =
+          dirty_layout_valid &&
+          CaptureConstantPayloadDelta(device_state.subspan(kVertexConstantsOffset, kVertexConstantsSize),
+                                      dirty_delta.vertex_constant_ranges, kNativeConstantGroupBytes,
+                                      segment.vertex_constants) &&
+          CaptureConstantPayloadDelta(device_state.subspan(kPixelConstantsOffset, kPixelConstantsSize),
+                                      dirty_delta.pixel_constant_ranges, kNativeConstantGroupBytes,
+                                      segment.pixel_constants);
       segment.draw_id = batch.draw_id;
+      if (!constants_captured) segment.draws.clear();
       segment.draws.reserve(count);
-      for (uint32_t index = 0; index < count; ++index) {
+      for (uint32_t index = 0; constants_captured && index < count; ++index) {
         const ShadowBatchEntry& entry = batch.entries[index];
         auto vertex_buffer = CaptureBufferResource(entry.vertex_buffer);
         auto index_buffer = CaptureBufferResource(entry.index_buffer);
@@ -4660,6 +4680,9 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
       }
     }
   }
+  if (count && REXCVAR_GET(gta4_native_shadow_batch_segments) &&
+      REXCVAR_GET(gta4_native_shadow_batch_draws))
+    g_batch_segment_rejects[producer_batch_leader_ ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
   producer_batch_leader_ = nullptr;
   uint32_t previous_stride = UINT32_MAX;
   const bool batch_reuse = REXCVAR_GET(gta4_native_shadow_batch_reuse) &&
@@ -8483,7 +8506,8 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                                   "resolve-swaps=%.1f/%.1f present-from-surface=%.2f "
                                   "materialize draw/clear/rclear/other=%.1f/%.1f/%.1f/%.1f skipped=%.1f "
                                   "indexed-merged=%.1f batch-extras=%.1f batch-extras-failed=%.1f "
-                                  "batch-segments=%.1f batch-segments-failed=%.1f",
+                                  "batch-segments=%.1f batch-segments-failed=%.1f "
+                                  "segment-rejects state/layout/leader/no-leader=%.1f/%.1f/%.1f/%.1f",
                                   g_invisible_draws_skipped.exchange(0) / 120.0,
                                   g_repeated_clears_skipped.exchange(0) / 120.0,
                                   g_water_reflections_skipped.exchange(0) / 120.0,
@@ -8505,7 +8529,11 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                                   g_batch_extras_recorded.exchange(0) / 120.0,
                                   g_batch_extras_failed.exchange(0) / 120.0,
                                   g_batch_segments_expanded.exchange(0) / 120.0,
-                                  g_batch_segments_failed.exchange(0) / 120.0);
+                                  g_batch_segments_failed.exchange(0) / 120.0,
+                                  g_batch_segment_rejects[0].exchange(0) / 120.0,
+                                  g_batch_segment_rejects[1].exchange(0) / 120.0,
+                                  g_batch_segment_rejects[2].exchange(0) / 120.0,
+                                  g_batch_segment_rejects[3].exchange(0) / 120.0);
               {
                 std::string a2, a11;
                 for (uint32_t i = 0; i < g_resolve_swap_rejects.size(); ++i) {
@@ -8696,19 +8724,13 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                     ? std::make_shared<const std::vector<NativeBatchDraw>>(segment.draws.begin() + 1,
                                                                            segment.draws.end())
                     : nullptr;
-            // Only c0-c15 change: one vertex constant range, nothing else.
-            auto& vertex = copy.shader_constant_delta.vertex_constants;
-            vertex.ranges.clear();
-            vertex.payload.assign(segment.vertex_constants.begin(), segment.vertex_constants.end());
-            vertex.complete_snapshot = false;
-            vertex.ranges.push_back({0, 0, uint32_t(segment.vertex_constants.size())});
-            auto& pixel = copy.shader_constant_delta.pixel_constants;
-            pixel.ranges.clear();
-            pixel.payload.clear();
-            pixel.complete_snapshot = false;
+            // The constants that changed since the previous drawable, nothing else.
+            copy.shader_constant_delta.vertex_constants = segment.vertex_constants;
+            copy.shader_constant_delta.pixel_constants = segment.pixel_constants;
             copy.shader_constant_delta.booleans_present = false;
             copy.shader_constant_delta.compare_snapshot = false;
-            copy.dirty_components = DirtyStateComponentBit(DirtyStateComponent::kVertexConstants);
+            copy.dirty_components = DirtyStateComponentBit(DirtyStateComponent::kVertexConstants) |
+                                    DirtyStateComponentBit(DirtyStateComponent::kPixelConstants);
             copy.captured_vertex_constants_hash = 0;
             copy.captured_pixel_constants_hash = 0;
             copy.vertex_constants_upload_hash = 0;

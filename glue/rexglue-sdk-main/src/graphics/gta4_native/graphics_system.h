@@ -497,7 +497,10 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   // meshes. The render worker turns each into a command of its own (the
   // leader's state with these constants), right after the leader.
   struct NativeBatchSegment {
-    std::array<uint8_t, 256> vertex_constants{};
+    // The vertex and pixel constants that changed since the previous drawable
+    // (the dirty groups' current values), applied in order by the worker.
+    ConstantPayloadDelta vertex_constants;
+    ConstantPayloadDelta pixel_constants;
     std::vector<NativeBatchDraw> draws;
     uint64_t draw_id = 0;
   };
