@@ -679,6 +679,12 @@ public class LauncherActivity extends Activity {
                     new String[] {"Default", "Auto", "Xbox 360", "PlayStation 3", "PlayStation 4",
                             "PlayStation 5", "Switch"},
                     new String[] {"auto", "xbox360", "ps3", "ps4", "ps5", "switch"}),
+            new GraphicsSetting("Minimap position",
+                    "Auto puts the minimap at the top-left while the touch controls are shown. "
+                            + "Top or Bottom keeps it there, with or without touch controls",
+                    new String[] {"gta4_radar_position"},
+                    new String[] {"Default", "Auto", "Top", "Bottom"},
+                    new String[] {"auto", "top", "bottom"}),
             new GraphicsSetting("Hold to sprint",
                     "Controller: hold A to sprint instead of tapping it (on foot)",
                     new String[] {"gta4_hold_to_sprint"},

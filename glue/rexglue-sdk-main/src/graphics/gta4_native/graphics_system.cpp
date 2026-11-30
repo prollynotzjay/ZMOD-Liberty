@@ -307,11 +307,12 @@ REXCVAR_DEFINE_UINT32(gta4_native_buffer_validation_interval, 4, "GTA IV/Graphic
                       "most once every N frames (1 = every frame). Lock/unlock still marks a "
                       "buffer dirty at once; this only spaces out the check for writes without one")
     .range(1, 8);
-REXCVAR_DEFINE_BOOL(gta4_native_shadow_batch_reuse, true, "GTA IV/Graphics/Native Renderer",
+REXCVAR_DEFINE_BOOL(gta4_native_shadow_batch_reuse, false, "GTA IV/Graphics/Native Renderer",
                     "Native draw path mode 5: capture a shadow batch's first mesh in full and "
                     "copy it for the drawable's other meshes, swapping only their vertex and "
                     "index buffers (same matrices, shaders, state and vertex layout), instead "
-                    "of capturing every mesh and its vertex input commands");
+                    "of capturing every mesh and its vertex input commands. Off: run 32 had "
+                    "every shadow flickering with it on, for no capture time saved");
 REXCVAR_DEFINE_BOOL(gta4_native_capture_timing, false, "GTA IV/Diagnostics",
                     "Log every 10 s where the title commands' capture time goes (lock, copy, "
                     "texture protection, queueing), per draw and for the other commands");

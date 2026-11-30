@@ -15,10 +15,26 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include <rex/cvar.h>
 #include <rex/input/absolute_pointer.h>
 #include <rex/runtime.h>
 
+REXCVAR_DEFINE_STRING(gta4_radar_position, "auto", "GTA IV/Interface",
+                      "Where the minimap sits: auto = top-left while the touch controls are "
+                      "shown (they cover its corner), else bottom-left; top or bottom = always "
+                      "there, with or without touch controls")
+    .allowed({"auto", "top", "bottom"});
+
 namespace gta4::input {
+// The minimap at the top of the screen: with the touch controls (auto, they
+// cover the bottom-left corner) or always / never, whatever the controls.
+static bool RadarAtTop() noexcept {
+  const std::string& position = REXCVAR_GET(gta4_radar_position);
+  if (position == "top") return true;
+  if (position == "bottom") return false;
+  return ContextTouchHudLayoutActive();
+}
+
 namespace {
 constexpr uint32_t kRadarRenderPhaseVtable = 0x82013C9C;
 constexpr uint32_t kViewportCopyVtable = 0x82001150;
@@ -200,7 +216,7 @@ void PlaceTouchHelp(PPCContext& context, uint8_t* base, uint32_t position, uint3
   help_wrap = {};
   const auto facts = GetTouchContextSnapshot();
   rex::input::TouchPresentationState presentation;
-  if (facts.frontend || facts.map || !ContextTouchHudLayoutActive() ||
+  if (facts.frontend || facts.map || !RadarAtTop() ||
       !rex::input::GetTouchPresentationState(&presentation) || !presentation.valid ||
       !presentation.focused || presentation.output_width <= 0 || presentation.output_height <= 0 ||
       !RadarSpan(base, kAuthoredRadarRect, 16) || !RadarSpan(base, position, 8, true) ||
@@ -326,7 +342,7 @@ void CopyTouchRadarViewport(PPCContext& context, uint8_t* base) {
 #endif
         // The drawable snapshot retains visibility through the one-second
         // fade, while native frontend/map state always keeps its own viewport.
-        if (ContextTouchHudLayoutActive()) {
+        if (RadarAtTop()) {
           const double top = double(presentation.safe_area_y) / presentation.output_height;
           const double bottom = (double(presentation.safe_area_y) + presentation.safe_area_height) /
                                 presentation.output_height;
