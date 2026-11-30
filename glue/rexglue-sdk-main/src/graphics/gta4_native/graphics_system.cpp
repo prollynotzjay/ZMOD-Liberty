@@ -4388,8 +4388,12 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   }
   if (tv_envelope) native_command.tv_trace = std::make_shared<TvTraceContext>(tv_context);
   if (fire_envelope) native_command.fire_trace = std::make_shared<FireTraceContext>(fire_context);
+  // The batch's first draw, before the state set ahead of it (the batch's
+  // declaration, stream and index commands, constants) is attached below: the
+  // copies follow it in the queue, so that state is already applied for them.
+  // (Run 31: requiring no pending state here never made a template.)
   if (producer_batch_capture_ && native_command.type == CommandType::kDrawIndexedPrimitive &&
-      native_command.pending_state.empty() && producer_pending_state_.empty()) {
+      native_command.pending_state.empty()) {
     producer_batch_template_ = std::make_shared<NativeCommand>(native_command);
   }
 
