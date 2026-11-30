@@ -413,6 +413,7 @@ elseif(ANDROID)
         src/android/android_performance_hint.cpp
         src/android/android_stale_object_guard.cpp
         src/android/android_thread_pinning.cpp
+        src/android/android_title_profiler.cpp
         src/android/android_power.cpp)
     # The launcher's installer: the same source inspection and installation
     # code as the in-game installer dialog, without the rest of the title, so

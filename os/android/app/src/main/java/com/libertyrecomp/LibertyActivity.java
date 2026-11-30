@@ -419,6 +419,9 @@ public class LibertyActivity extends SDLActivity {
             // Per-phase draw-list time and DC classes (shadow pass research).
             arguments.removeIf(a -> a.startsWith("--gta4_draw_list_census="));
             arguments.add("--gta4_draw_list_census=true");
+            // What the game's main loop thread does in its slow frames.
+            arguments.removeIf(a -> a.startsWith("--gta4_title_profiler="));
+            arguments.add("--gta4_title_profiler=true");
             // Where each title command's capture time goes.
             arguments.removeIf(a -> a.startsWith("--gta4_native_capture_timing="));
             arguments.add("--gta4_native_capture_timing=true");
