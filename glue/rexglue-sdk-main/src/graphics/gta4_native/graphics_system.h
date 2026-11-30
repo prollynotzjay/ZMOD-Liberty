@@ -2066,6 +2066,9 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     uint64_t draws = 0, others = 0, coalesced = 0;
     uint64_t draw_total = 0, other_total = 0, lock_wait = 0;
     uint64_t validate = 0, temporal = 0, protection = 0, publish = 0, publishes = 0;
+    // Inside validate (ValidateAndCopyCommand) and protection, per draw.
+    uint64_t constants = 0, fixed_and_targets = 0, buffers = 0, textures = 0;
+    uint64_t buffer_captures = 0, textured_draws = 0, protection_collect = 0;
   };
   ProducerCaptureTiming producer_capture_timing_;  // command_capture_mutex_
   // Streams each registered vertex declaration reads (a bit per stream), for

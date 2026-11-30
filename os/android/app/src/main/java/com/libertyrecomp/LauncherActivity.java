@@ -778,11 +778,18 @@ public class LauncherActivity extends Activity {
                             "Compact capture", "Batched"},
                     new String[] {"0", "1", "2", "3", "4", "5"}),
             new GraphicsSetting("Capture declared streams",
-                    "Test: each draw captures only the vertex buffers its vertex layout reads, "
+                    "Each draw captures only the vertex buffers its vertex layout reads, "
                             + "not leftovers from earlier draws. Same picture, less CPU time",
                     new String[] {"gta4_native_capture_declared_streams"},
                     new String[] {"Default", "Off", "On"},
                     new String[] {"false", "true"}),
+            new GraphicsSetting("Mesh checks",
+                    "How often a mesh's copy is compared with the game's memory, in case the game "
+                            + "changed it without saying so. Every 4th frame (default) saves CPU "
+                            + "time; pick Every frame if a model ever shows wrong or stretched",
+                    new String[] {"gta4_native_buffer_validation_interval"},
+                    new String[] {"Default", "Every frame", "Every 2nd frame", "Every 4th frame"},
+                    new String[] {"1", "2", "4"}),
             new GraphicsSetting("Reuse pipeline state",
                     "Test: skips re-hashing the draw state when it is the same as the previous "
                             + "draw's. Same picture, a little less CPU time",
@@ -940,6 +947,7 @@ public class LauncherActivity extends Activity {
             case "Frame threads on big cores":
             case "Native draw path":
             case "Capture declared streams":
+            case "Mesh checks":
             case "Reuse pipeline state":
                 return 1;
             default:

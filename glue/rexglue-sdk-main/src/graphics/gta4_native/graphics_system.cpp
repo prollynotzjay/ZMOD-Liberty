@@ -302,10 +302,15 @@ REXCVAR_DEFINE_BOOL(gta4_native_upload_memo_first, true, "GTA IV/Graphics/Native
 // Every draw captured every vertex stream slot holding a buffer, including
 // stale ones left by earlier draws; the recorder binds only the streams the
 // declaration's elements read (GetRequiredVertexStreams).
+REXCVAR_DEFINE_UINT32(gta4_native_buffer_validation_interval, 4, "GTA IV/Graphics/Native Renderer",
+                      "Check a clean vertex/index buffer's shadow copy against guest memory at "
+                      "most once every N frames (1 = every frame). Lock/unlock still marks a "
+                      "buffer dirty at once; this only spaces out the check for writes without one")
+    .range(1, 8);
 REXCVAR_DEFINE_BOOL(gta4_native_capture_timing, false, "GTA IV/Diagnostics",
                     "Log every 10 s where the title commands' capture time goes (lock, copy, "
                     "texture protection, queueing), per draw and for the other commands");
-REXCVAR_DEFINE_BOOL(gta4_native_capture_declared_streams, false, "GTA IV/Graphics/Native Renderer",
+REXCVAR_DEFINE_BOOL(gta4_native_capture_declared_streams, true, "GTA IV/Graphics/Native Renderer",
                     "Capture only the vertex streams the current declaration reads (a buffer "
                     "capture per stream less for stale slots)");
 REXCVAR_DEFINE_BOOL(gta4_native_fixed_state_memo, false, "GTA IV/Graphics/Native Renderer",
@@ -4391,6 +4396,8 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   producer_pending_state_.clear();
   if (capture_timing) timing_scope.Lap();
   CollectTextureProtection(native_command);
+  if (capture_timing && timing_scope.draw)
+    producer_capture_timing_.protection_collect += timing_scope.Lap();
   QueueTextureProtection(native_command, true);
   if (capture_timing) timing_scope.protection = timing_scope.Lap();
   if (stageable && !phone_envelope && !tv_envelope && !fire_envelope && !profile_transport &&
@@ -4507,11 +4514,17 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
       REXLOG_INFO(
           "gta4-native-capture-timing: draws/s={:.0f} others/s={:.0f} coalesced/s={:.0f} "
           "ms/s: draws={:.1f} others={:.1f} lock-wait={:.1f} | us/draw: total={:.2f} "
-          "validate={:.2f} temporal={:.2f} protection={:.2f} publish={:.2f} (publishes/s={:.0f})",
+          "validate={:.2f} temporal={:.2f} protection={:.2f} publish={:.2f} (publishes/s={:.0f}) | "
+          "validate: constants={:.2f} fixed+targets={:.2f} buffers={:.2f} textures={:.2f} "
+          "buffer-captures/draw={:.2f} textured={:.0f}% | protection: collect={:.2f} queue={:.2f}",
           double(t.draws) / seconds, double(t.others) / seconds, double(t.coalesced) / seconds,
           double(t.draw_total) * ms, double(t.other_total) * ms, double(t.lock_wait) * ms,
           double(t.draw_total) * us, double(t.validate) * us, double(t.temporal) * us,
-          double(t.protection) * us, double(t.publish) * us, double(t.publishes) / seconds);
+          double(t.protection_collect + t.protection) * us, double(t.publish) * us,
+          double(t.publishes) / seconds, double(t.constants) * us, double(t.fixed_and_targets) * us,
+          double(t.buffers) * us, double(t.textures) * us,
+          double(t.buffer_captures) / double(t.draws), 100.0 * double(t.textured_draws) / double(t.draws),
+          double(t.protection_collect) * us, double(t.protection) * us);
       t = {};
       t.window_begin = now;
     }
@@ -5411,8 +5424,10 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
     shadow_caster = (draw.origin_flags & kDrawCommandOriginShadowCaster) != 0;
   }
   bool shadow_reuse = false;
-  const auto shadow_tick = [shadow_caster]() {
-    return shadow_caster ? rex::chrono::Clock::QueryHostTickCount() : uint64_t{0};
+  const bool section_timing = draw_command && REXCVAR_GET(gta4_native_capture_timing);
+  const bool timed = shadow_caster || section_timing;
+  const auto shadow_tick = [timed]() {
+    return timed ? rex::chrono::Clock::QueryHostTickCount() : uint64_t{0};
   };
   const uint64_t shadow_begin = shadow_tick();
   uint64_t shadow_constants_end = shadow_begin, shadow_targets_end = shadow_begin;
@@ -5670,6 +5685,7 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
           LoadGuestWord(device_state, kStreamBufferBase + stream * sizeof(uint32_t));
       if (handle) {
         native_command.vertex_buffers[stream] = CaptureBufferResource(handle);
+        if (section_timing) ++producer_capture_timing_.buffer_captures;
       }
     }
     if (header.type == CommandType::kDrawIndexedPrimitive) {
@@ -5775,6 +5791,16 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       }
       native_command.textures[stage] = CaptureTextureResource(handle, fetch, stage);
     }
+  }
+  if (section_timing) {
+    const uint64_t end = shadow_tick();
+    ProducerCaptureTiming& timing = producer_capture_timing_;
+    timing.constants += shadow_constants_end - shadow_begin;
+    timing.fixed_and_targets += shadow_targets_end - shadow_constants_end;
+    timing.buffers += shadow_buffers_end - shadow_buffers_begin;
+    timing.textures += end - shadow_buffers_end;
+    if (native_command.used_texture_mask) ++timing.textured_draws;
+    if (native_command.index_buffer) ++timing.buffer_captures;
   }
   if (shadow_caster) {
     if (!shadow_reuse && native_command.used_texture_mask) producer_shadow_template_.valid = false;
@@ -5984,10 +6010,14 @@ Gta4NativeGraphicsSystem::CaptureBufferResource(uint32_t handle) {
       // slot is dropped when the handle is dirtied. Meshes drawn many times a
       // frame then skip the cold shadow compare and the stores into the
       // resource that the recorder reads.
-      if (REXCVAR_GET(gta4_native_buffer_validation_per_frame) &&
-          cached->last_used_frame.load(std::memory_order_relaxed) ==
-              g_native_memory_profile_event_frame.load(std::memory_order_relaxed)) {
-        return cached;
+      // With an interval N > 1, a buffer validated in the last N frames is
+      // reused without the compare (its last_used_frame is the validation's).
+      if (REXCVAR_GET(gta4_native_buffer_validation_per_frame)) {
+        const uint32_t now = g_native_memory_profile_event_frame.load(std::memory_order_relaxed);
+        const uint32_t validated = cached->last_used_frame.load(std::memory_order_relaxed);
+        const uint32_t interval =
+            std::max<uint32_t>(1, REXCVAR_GET(gta4_native_buffer_validation_interval));
+        if (validated == now || (interval > 1 && now - validated < interval)) return cached;
       }
       const uint8_t* cached_data = memory_->TranslateVirtual<const uint8_t*>(data_address);
       if (cached_data) {
@@ -21613,6 +21643,12 @@ void Gta4NativeGraphicsSystem::CollectTextureProtection(const NativeCommand& com
 }
 
 void Gta4NativeGraphicsSystem::QueueTextureProtection(const NativeCommand& command, bool retain) {
+  // Nothing to retain or release (untextured draws, most shadow casters):
+  // QueueTextureProtectionLocked would visit an empty list.
+  if (command.protected_generations_collected && !command.protected_generation_count &&
+      !command.protected_generations_overflow) {
+    return;
+  }
   std::lock_guard lock(queued_protection_mutex_);
   QueueTextureProtectionLocked(command, retain);
 }

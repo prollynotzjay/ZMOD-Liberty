@@ -3471,12 +3471,44 @@ Mode SurfaceMode(uint32_t handle) {
   return Mode::kNone;
 }
 
-// The device's colour target 0 and depth surface (as SkipShadowCapture reads them).
+// Diagnostics (gta4-reflection-skip lines): draws checked and matched, and a
+// sample of the targets draws were made into, against the registered surfaces.
+std::atomic<uint64_t> checks{0}, matches{0};
+
+void LogDiagnostics(uint8_t* base, uint32_t device) {
+  const uint64_t count = checks.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (count != 1 && (count & 0xFFFF)) return;
+  static std::atomic<uint32_t> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) >= 48) return;
+  std::string registered;
+  for (const Slot& slot : slots) {
+    const uint32_t handle = slot.handle.load(std::memory_order_relaxed);
+    if (handle)
+      registered += fmt::format(" {}:{:08X}", slot.family.load(std::memory_order_relaxed), handle);
+  }
+  REXLOG_INFO("gta4-reflection-skip: checks={} matches={} dropped={} frame={} device={:08X} "
+              "rt={:08X},{:08X},{:08X},{:08X} depth={:08X} registered{}",
+              count, matches.load(std::memory_order_relaxed),
+              dropped.load(std::memory_order_relaxed), frame.load(std::memory_order_relaxed),
+              device, LoadU32(base, device + 12432), LoadU32(base, device + 12436),
+              LoadU32(base, device + 12440), LoadU32(base, device + 12444),
+              LoadU32(base, device + 12448), registered);
+}
+
+// The device's colour targets and depth surface (as SkipShadowCapture reads them).
 Mode DeviceMode(uint8_t* base, uint32_t device) {
   if (!base || !device) return Mode::kNone;
-  const Mode color = SurfaceMode(LoadU32(base, device + 12432));
-  if (color != Mode::kNone) return color;
-  return SurfaceMode(LoadU32(base, device + 12448));
+  LogDiagnostics(base, device);
+  for (uint32_t index = 0; index < 4; ++index) {
+    const Mode color = SurfaceMode(LoadU32(base, device + 12432 + index * 4));
+    if (color != Mode::kNone) {
+      matches.fetch_add(1, std::memory_order_relaxed);
+      return color;
+    }
+  }
+  const Mode depth = SurfaceMode(LoadU32(base, device + 12448));
+  if (depth != Mode::kNone) matches.fetch_add(1, std::memory_order_relaxed);
+  return depth;
 }
 
 template <typename Command>
