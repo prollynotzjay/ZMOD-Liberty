@@ -466,6 +466,7 @@ void NoteMaterialEval(uint32_t kind, uint32_t material, uint32_t model, uint32_t
 // Override path of the drawable draw (no per-material binding): census, then
 // the game's code or the native draw path (gta4_native_draw_path).
 extern "C" void sub_828CC1A0(PPCContext& ctx, uint8_t* base) {
+  if (gta4::SkipReflectionGeometry()) return;
   if (gta4::draw_census::Enabled())
     gta4::draw_census::NoteModelDraw(1, REX_LOAD_U32(gta4::draw_census::kOverrideShaderGlobal),
                                      uint32_t(ctx.lr));

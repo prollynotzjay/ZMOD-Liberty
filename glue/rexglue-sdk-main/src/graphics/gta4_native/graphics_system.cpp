@@ -5037,7 +5037,13 @@ void Gta4NativeGraphicsSystem::SampleReplayCensus(const NativeCommand& native_co
     const bool shaders = last.vertex_shader == current.vertex_shader &&
                          last.pixel_shader == current.pixel_shader;
     const bool same_textures = last.textures == current.textures;
-    const bool fixed = last.fixed_state == current.fixed_state;
+    // The clip planes (fixed-state bytes 24-39) follow the camera every frame
+    // (run 29): a per-frame value like the view matrices, so left out here.
+    NativeFixedFunctionState last_fixed = last.fixed, current_fixed = current.fixed;
+    last_fixed.clip_plane_bits = {};
+    current_fixed.clip_plane_bits = {};
+    const bool fixed =
+        std::memcmp(&last_fixed, &current_fixed, sizeof(NativeFixedFunctionState)) == 0;
     const bool buffer = last.vertex_buffer == current.vertex_buffer;
     uint32_t vertex_changed = 0, pixel_changed = 0, vertex_own = 0, pixel_own = 0;
     for (size_t index = 0; index < current.vertex_registers.size(); ++index) {

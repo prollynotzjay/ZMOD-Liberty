@@ -3485,7 +3485,7 @@ Mode PhaseMode() {
 // Diagnostics (gta4-reflection-skip lines, every 10 s): draws checked and
 // matched (by phase, by surface), and the targets of the last draw checked
 // against the registered surfaces.
-std::atomic<uint64_t> checks{0}, matches{0}, phase_matches{0};
+std::atomic<uint64_t> checks{0}, matches{0}, phase_matches{0}, geometry_skipped{0};
 
 void LogDiagnostics(uint8_t* base, uint32_t device) {
   const uint64_t count = checks.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3502,11 +3502,12 @@ void LogDiagnostics(uint8_t* base, uint32_t device) {
     if (handle)
       registered += fmt::format(" {}:{:08X}", slot.family.load(std::memory_order_relaxed), handle);
   }
-  REXLOG_INFO("gta4-reflection-skip: checks={} phase-matches={} surface-matches={} dropped={} "
-              "frame={} phase={} device={:08X} rt={:08X},{:08X},{:08X},{:08X} depth={:08X} "
-              "registered{}",
+  REXLOG_INFO("gta4-reflection-skip: checks={} phase-matches={} surface-matches={} "
+              "geometry-skipped={} dropped={} frame={} phase={} device={:08X} "
+              "rt={:08X},{:08X},{:08X},{:08X} depth={:08X} registered{}",
               count, phase_matches.load(std::memory_order_relaxed),
               matches.load(std::memory_order_relaxed),
+              geometry_skipped.load(std::memory_order_relaxed),
               dropped.load(std::memory_order_relaxed), frame.load(std::memory_order_relaxed),
               int(rex::graphics::gta4_native::CurrentRetailPhase()), device,
               LoadU32(base, device + 12432), LoadU32(base, device + 12436),
@@ -3556,7 +3557,16 @@ bool Drop(const Command& command) {
   return true;
 }
 }  // namespace reflection_skip
+}  // namespace
 
+bool gta4::SkipReflectionGeometry() {
+  if (g_active_native_capture.active) return false;
+  if (reflection_skip::PhaseMode() == reflection_skip::Mode::kNone) return false;
+  reflection_skip::geometry_skipped.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+namespace {
 template <typename Command>
 bool SubmitNativeCommand(const Command& command) {
   uint32_t help_device = 0;
@@ -4311,12 +4321,22 @@ bool ReplayCachedNativeCommandList(PPCContext& ctx, uint8_t* base, uint32_t devi
     return true;
   }
 
+  const reflection_skip::Mode reflection_mode = reflection_skip::PhaseMode();
   for (size_t command_index = 0; command_index < cached->commands.size(); ++command_index) {
     const auto& command = cached->commands[command_index];
     if (!CachedSelectorMatches(command.selector_mask, replay_mask)) {
       continue;
     }
     ++selected_count;
+    // A dropped reflection frame: its cached draws (and with kAll its clears
+    // and resolves) are not replayed, as SubmitNativeCommand drops live ones.
+    if (reflection_mode != reflection_skip::Mode::kNone &&
+        (IsDrawCommandType(command.type) ||
+         (reflection_mode == reflection_skip::Mode::kAll &&
+          (command.type == CommandType::kClear || command.type == CommandType::kResolve)))) {
+      reflection_skip::dropped.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
     if (command.type == CommandType::kResolve && command.bytes.size() == sizeof(ResolveCommand)) {
       ResolveCommand resolve{};
       std::memcpy(&resolve, command.bytes.data(), sizeof(resolve));
@@ -4736,11 +4756,13 @@ class MaterialEvalCensus {
 }  // namespace
 
 extern "C" void sub_828C66E8(PPCContext& ctx, uint8_t* base) {
+  if (gta4::SkipReflectionGeometry()) return;
   MaterialEvalCensus census(1, ctx);
   __imp__sub_828C66E8(ctx, base);
 }
 
 extern "C" void sub_828C6620(PPCContext& ctx, uint8_t* base) {
+  if (gta4::SkipReflectionGeometry()) return;
   MaterialEvalCensus census(0, ctx);
   ScopedFireMaterial fire_scope(ctx, base);
   TraceKnownOffscreenTransformTransition("offscreen-transition-material-list-render", ctx, base,
@@ -4771,6 +4793,7 @@ extern "C" void sub_821BE8A0(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_828D41A8(PPCContext& ctx, uint8_t* base) {
+  if (gta4::SkipReflectionGeometry()) return;
   if (gta4::draw_census::Enabled())
     gta4::draw_census::NoteModelDraw(0, LoadU32(base, gta4::draw_census::kOverrideShaderGlobal),
                                      uint32_t(ctx.lr));

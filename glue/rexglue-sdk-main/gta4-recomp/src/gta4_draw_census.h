@@ -17,3 +17,10 @@ void NoteOverrideSet(uint32_t shader, uint32_t caller);
 void NoteMaterialEval(uint32_t kind, uint32_t material, uint32_t model, uint32_t index,
                       uint64_t draws, uint64_t commands, uint64_t ticks);
 }  // namespace gta4::draw_census
+
+namespace gta4 {
+// True while a water or environment reflection phase runs on a frame its
+// interval drops (gta4_reflection_cpu_skip): the game's geometry draws for it
+// (drawables, the override path, material evaluations) return at once.
+bool SkipReflectionGeometry();
+}  // namespace gta4
