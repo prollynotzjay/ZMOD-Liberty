@@ -4710,6 +4710,7 @@ void TraceKnownOffscreenTransformTransition(std::string_view point, PPCContext& 
 }
 
 extern "C" void sub_828C6568(PPCContext& ctx, uint8_t* base) {
+  gta4::draw_census::ScopedEvalPart split_part(gta4::draw_census::kEvalBegin);
   if (PhoneCaptureActive()) {
     g_phone_context.material = ctx.r3.u32;
     PhoneTraceLog("material-select", fmt::format("run={} occurrence={} material={:08X} selector={} explicit={} caller={:08X}",
@@ -4768,11 +4769,22 @@ class MaterialEvalCensus {
     index_ = ctx.r5.u32;
     draws_ = gta4::gpu_pass::submitted_draws;
     commands_ = gta4::gpu_pass::submitted_commands;
+    // The split (every 8th frame, not the material cache's frames).
+    split_ = (reflection_skip::frame.load(std::memory_order_relaxed) & 7) == 4;
+    if (split_) {
+      gta4::draw_census::eval_split = {};
+      gta4::draw_census::eval_split.sampling = true;
+    }
     begin_ = rex::chrono::Clock::QueryHostTickCount();
   }
   ~MaterialEvalCensus() {
     --depth_;
     if (!active_) return;
+    if (split_) {
+      gta4::draw_census::eval_split.sampling = false;
+      gta4::draw_census::NoteMaterialEvalSplit(
+          kind_, rex::chrono::Clock::QueryHostTickCount() - begin_, gta4::draw_census::eval_split);
+    }
     gta4::draw_census::NoteMaterialEval(
         kind_, material_, model_, index_, gta4::gpu_pass::submitted_draws - draws_,
         gta4::gpu_pass::submitted_commands - commands_,
@@ -4783,7 +4795,7 @@ class MaterialEvalCensus {
 
  private:
   static inline thread_local uint32_t depth_ = 0;
-  bool active_;
+  bool active_, split_ = false;
   uint32_t kind_, material_ = 0, model_ = 0, index_ = 0;
   uint64_t draws_ = 0, commands_ = 0, begin_ = 0;
 };
@@ -5110,6 +5122,7 @@ extern "C" void sub_828C8E80(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_828C8F38(PPCContext& ctx, uint8_t* base) {
+  gta4::draw_census::ScopedEvalPart split_part(gta4::draw_census::kEvalApply);
   FireMaterialPass(ctx, base, false);
   LogKnownOffscreenTransformBoundary("offscreen-boundary-material-apply", ctx, base, ctx.r3.u32);
   __imp__sub_828C8F38(ctx, base);
@@ -5117,6 +5130,7 @@ extern "C" void sub_828C8F38(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_828DFF00(PPCContext& ctx, uint8_t* base) {
+  gta4::draw_census::ScopedEvalPart split_part(gta4::draw_census::kEvalVertexBind);
   LogKnownOffscreenTransformBoundary("offscreen-boundary-shader-select", ctx, base, ctx.r3.u32);
   __imp__sub_828DFF00(ctx, base);
 }
@@ -6126,6 +6140,7 @@ extern "C" void sub_82A4A600(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_828E0048(PPCContext& ctx, uint8_t* base) {
+  gta4::draw_census::ScopedEvalPart split_part(gta4::draw_census::kEvalTextures);
   const uint32_t resource_owner = ctx.r4.u32;
   const uint32_t logical_font_id =
       IsNativeMode() ? IdentifyVectorFontOwner(base, resource_owner) : 0;
@@ -7629,6 +7644,7 @@ extern "C" void sub_82A3EDA8(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_82A3E348(PPCContext& ctx, uint8_t* base) {
+  gta4::draw_census::ScopedEvalPart split_part(gta4::draw_census::kEvalD3DDraw);
   if (!IsNativeMode()) {
     __imp__sub_82A3E348(ctx, base);
     return;

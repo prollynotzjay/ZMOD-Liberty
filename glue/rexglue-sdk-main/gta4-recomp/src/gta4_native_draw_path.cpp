@@ -73,6 +73,7 @@
 // per geometry and the share of it spent in the capture.
 
 #include "gta4_native_draw_path.h"
+#include "gta4_draw_census.h"
 
 #include <cstdint>
 #include <mutex>
@@ -491,6 +492,7 @@ void NoteIndexedDraw(uint32_t primitive, uint32_t declaration, uint32_t vertex_b
 // One geometry draw: measured in modes 1-3; in verify mode also recorded, its
 // decoded draw set up for NoteIndexedDraw, and the device's dirty words read.
 extern "C" void sub_828C42F0(PPCContext& ctx, uint8_t* base) {
+  gta4::draw_census::ScopedEvalPart split_part(gta4::draw_census::kEvalGeometry);
   namespace ndp = gta4::native_draw_path;
   if (!ndp::g_in_override) {
     __imp__sub_828C42F0(ctx, base);

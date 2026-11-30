@@ -559,3 +559,25 @@ Fixed in the next build: the skip goes by the executing list's retail phase (17 
   - where it differs (vs/ps registers, render state, dirty masks);
   - whether the command sequence and draw count match.
 - If the exact share is high, mode 2 (on) skips the game's material setup and replays the recorded change plus its state commands. That removes the ~12.5 µs per material call (~225-255 ms/s in the G-buffer).
+
+## Level B, run 31 results and the native pass apply
+
+- Reflections at 0 are now honoured (the FPS guard had been writing "1" over them):
+  no material evaluations run in phases 17/19 at all.
+- Material cache verify: replaying an evaluation's recorded device change is exact
+  for 82% of G-buffer evaluations, 64% in the scene and 50% in shadows. The misses
+  are mostly vs c64-c72 and device state +1152..+1172: values that differ per
+  object for the same mesh and material.
+- Why (Rust notes, `grcprograms.rs`): `sub_828C6620` is begin technique
+  (`828C6568`), then per pass apply (`828C8F38`: render states `828E02E8`, program
+  binds `828DFF00`/`828DFF28`, and for each variable the pass uses, constants
+  `828DFF50`/`828E01E0` copied from the variable's data pointer in the material's
+  value block, or a texture `828E0048`), draw geometry (`828C42F0`), end
+  (`827BAEE0`). The per-object constants are global variables whose data the game
+  rewrites before each object: the pointer is stable, its contents are not.
+- So the cache should not replay values. A native pass apply keeps each pass's
+  resolved plan (states, programs, register/kind/count/data-pointer per use) and
+  copies the current data at draw time, which is right for per-object values.
+- First, the split census (`material-eval split` lines) says how the ~12 us per
+  evaluation divides between begin, apply (and its leaves), geometry (and its D3D
+  draw with the capture) and end, which decides whether the native apply is worth it.

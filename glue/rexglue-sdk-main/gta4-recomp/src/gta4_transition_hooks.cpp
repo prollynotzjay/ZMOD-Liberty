@@ -216,6 +216,12 @@ struct MaterialEvals {
   std::unordered_set<uint64_t> keys;
 };
 std::array<std::array<MaterialEvals, kPhases + 1>, 2> material_evals{};
+struct MaterialSplit {
+  uint64_t evals = 0, total = 0;
+  uint64_t ticks[gta4::draw_census::kEvalPartCount] = {};
+  uint64_t calls[gta4::draw_census::kEvalPartCount] = {};
+};
+std::array<std::array<MaterialSplit, kPhases + 1>, 2> material_splits{};
 uint64_t window_begin = 0;
 
 Pending Walk(uint8_t* base, uint32_t arena, uint32_t offset, uint32_t end_token, uint32_t ordinal,
@@ -336,6 +342,35 @@ void Record(uint8_t* base, const Pending& pending, uint64_t draws, uint64_t tick
                 total_calls / seconds, double(total_ticks) * ms_per_tick / seconds);
     for (auto& kind : material_evals)
       for (MaterialEvals& m : kind) m = {};
+    namespace dc = gta4::draw_census;
+    for (uint32_t kind = 0; kind < 2; ++kind) {
+      for (uint32_t index = 0; index <= kPhases; ++index) {
+        const MaterialSplit& m = material_splits[kind][index];
+        if (!m.evals) continue;
+        const double per = 1000.0 * ms_per_tick / double(m.evals);  // us per evaluation
+        const auto us = [&](dc::EvalPart part) { return double(m.ticks[part]) * per; };
+        const auto n = [&](dc::EvalPart part) { return double(m.calls[part]) / double(m.evals); };
+        const double parts = us(dc::kEvalBegin) + us(dc::kEvalApply) + us(dc::kEvalGeometry) +
+                             us(dc::kEvalEnd);
+        REXLOG_INFO(
+            "gta4-dl-census: material-eval split kind={} phase={}({}) sampled={} us/eval: "
+            "total={:.2f} begin={:.2f} apply={:.2f} [states={:.2f} vs-bind={:.2f} "
+            "ps-bind={:.2f} vs-const={:.2f} ps-const={:.2f} textures={:.2f}] geometry={:.2f} "
+            "[d3d-draw={:.2f}] end={:.2f} rest={:.2f} | calls/eval: passes={:.2f} states={:.1f} "
+            "vs-const={:.1f} ps-const={:.1f} textures={:.1f} draws={:.2f}",
+            kind ? "posed" : "rigid", index == kPhases ? -1 : int(index),
+            index == kPhases ? "unknown" : rex::graphics::gta4_native::RetailGpuPassName(index),
+            m.evals, double(m.total) * per, us(dc::kEvalBegin), us(dc::kEvalApply),
+            us(dc::kEvalRenderStates), us(dc::kEvalVertexBind), us(dc::kEvalPixelBind),
+            us(dc::kEvalVertexConstants), us(dc::kEvalPixelConstants), us(dc::kEvalTextures),
+            us(dc::kEvalGeometry), us(dc::kEvalD3DDraw), us(dc::kEvalEnd),
+            double(m.total) * per - parts, n(dc::kEvalApply), n(dc::kEvalRenderStates),
+            n(dc::kEvalVertexConstants), n(dc::kEvalPixelConstants), n(dc::kEvalTextures),
+            n(dc::kEvalD3DDraw));
+      }
+    }
+    for (auto& kind : material_splits)
+      for (MaterialSplit& m : kind) m = {};
   }
   end_fence = {};
   callbacks.clear();
@@ -461,10 +496,45 @@ void NoteMaterialEval(uint32_t kind, uint32_t material, uint32_t model, uint32_t
   m.commands += commands;
   m.keys.insert((uint64_t{material} << 32) ^ (uint64_t{model} << 8) ^ index);
 }
+uint64_t SplitNow() { return rex::chrono::Clock::QueryHostTickCount(); }
+void NoteMaterialEvalSplit(uint32_t kind, uint64_t total_ticks, const EvalSplit& split) {
+  const uint32_t phase = census::current_phase < census::kPhases ? census::current_phase
+                                                                 : census::kPhases;
+  std::lock_guard lock(census::mutex);
+  census::MaterialSplit& m = census::material_splits[kind & 1][phase];
+  ++m.evals;
+  m.total += total_ticks;
+  for (uint32_t part = 0; part < kEvalPartCount; ++part) {
+    m.ticks[part] += split.ticks[part];
+    m.calls[part] += split.calls[part];
+  }
+}
 }  // namespace gta4::draw_census
 
 // Override path of the drawable draw (no per-material binding): census, then
 // the game's code or the native draw path (gta4_native_draw_path).
+// Material evaluation split: the pass's leaves (timing only).
+extern "C" void sub_828DFF28(PPCContext& ctx, uint8_t* base) {
+  gta4::draw_census::ScopedEvalPart part(gta4::draw_census::kEvalPixelBind);
+  __imp__sub_828DFF28(ctx, base);
+}
+extern "C" void sub_828DFF50(PPCContext& ctx, uint8_t* base) {
+  gta4::draw_census::ScopedEvalPart part(gta4::draw_census::kEvalVertexConstants);
+  __imp__sub_828DFF50(ctx, base);
+}
+extern "C" void sub_828E01E0(PPCContext& ctx, uint8_t* base) {
+  gta4::draw_census::ScopedEvalPart part(gta4::draw_census::kEvalPixelConstants);
+  __imp__sub_828E01E0(ctx, base);
+}
+extern "C" void sub_828E02E8(PPCContext& ctx, uint8_t* base) {
+  gta4::draw_census::ScopedEvalPart part(gta4::draw_census::kEvalRenderStates);
+  __imp__sub_828E02E8(ctx, base);
+}
+extern "C" void sub_827BAEE0(PPCContext& ctx, uint8_t* base) {
+  gta4::draw_census::ScopedEvalPart part(gta4::draw_census::kEvalEnd);
+  __imp__sub_827BAEE0(ctx, base);
+}
+
 extern "C" void sub_828CC1A0(PPCContext& ctx, uint8_t* base) {
   if (gta4::SkipReflectionGeometry()) return;
   if (gta4::draw_census::Enabled())
