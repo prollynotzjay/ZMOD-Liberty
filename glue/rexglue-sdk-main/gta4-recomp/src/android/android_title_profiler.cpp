@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <time.h>
@@ -33,6 +34,10 @@
 
 #include <rex/cvar.h>
 #include <rex/system/thread_state.h>
+
+#include "gta4_gpu_pass_context.h"
+
+extern std::atomic<uint64_t> g_repeated_texture_binds;
 
 REXCVAR_DEFINE_BOOL(gta4_title_profiler, false, "GTA IV/Performance",
                     "Sample the game's main loop thread (~1 kHz, on a little core) and log the "
@@ -66,6 +71,62 @@ int64_t RunNs(int fd) {
 
 using Sites = std::unordered_map<uint32_t, int64_t>;  // guest lr -> run ns
 
+// Every thread's run time (ns, from schedstat) and name: which threads are
+// busy besides the title thread (the update thread, the render worker, the
+// recorder), so the next limit after the title thread is known.
+struct ThreadTime { int64_t run = 0; std::string name; };
+std::unordered_map<int, ThreadTime> ReadThreadTimes() {
+  std::unordered_map<int, ThreadTime> times;
+  DIR* tasks = opendir("/proc/self/task");
+  if (!tasks) return times;
+  while (dirent* entry = readdir(tasks)) {
+    const int tid = std::atoi(entry->d_name);
+    if (tid <= 0) continue;
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", tid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) continue;
+    ThreadTime time;
+    time.run = RunNs(fd);
+    close(fd);
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+    const int name_fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (name_fd >= 0) {
+      char name[32] = {};
+      const ssize_t length = read(name_fd, name, sizeof(name) - 1);
+      close(name_fd);
+      if (length > 0) {
+        name[length] = 0;
+        if (name[length - 1] == 10) name[length - 1] = 0;  // the trailing newline
+        time.name = name;
+      }
+    }
+    if (time.run >= 0) times.emplace(tid, std::move(time));
+  }
+  closedir(tasks);
+  return times;
+}
+
+std::string BusyThreads(std::unordered_map<int, ThreadTime>& last, double frames) {
+  auto now = ReadThreadTimes();
+  std::vector<std::pair<int64_t, int>> busy;
+  for (const auto& [tid, time] : now) {
+    const auto before = last.find(tid);
+    if (before == last.end() || time.run < before->second.run) continue;
+    busy.emplace_back(time.run - before->second.run, tid);
+  }
+  std::sort(busy.rbegin(), busy.rend());
+  std::string line;
+  char item[80];
+  for (size_t index = 0; index < busy.size() && index < 8; ++index) {
+    std::snprintf(item, sizeof(item), " %s:%d=%.1f", now[busy[index].second].name.c_str(),
+                  busy[index].second, double(busy[index].first) / 1e6 / frames);
+    line += item;
+  }
+  last = std::move(now);
+  return line;
+}
+
 std::string Top(const Sites& sites, double divide, size_t count) {
   std::vector<std::pair<int64_t, uint32_t>> sorted;
   sorted.reserve(sites.size());
@@ -93,6 +154,7 @@ void SamplerLoop() {
   uint32_t frame = 0;
   int64_t frame_run = 0, frame_begin = NowNs();
   Sites frame_sites, normal_sites;
+  std::unordered_map<int, ThreadTime> thread_times = ReadThreadTimes();
   uint64_t normal_frames = 0, long_frames = 0;
   int64_t normal_run = 0, window_begin = NowNs();
   for (;;) {
@@ -148,6 +210,19 @@ void SamplerLoop() {
     frame_run = 0;
     frame_begin = now;
     if (now - window_begin >= 10'000'000'000ll && normal_frames) {
+      __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
+                          "gta4-title-profile: threads cpu ms/frame:%s",
+                          BusyThreads(thread_times, double(normal_frames + long_frames)).c_str());
+      {
+        const double frames = double(normal_frames + long_frames);
+        __android_log_print(
+            ANDROID_LOG_WARN, "LibertyRecomp",
+            "gta4-title-profile: submit batches/frame=%.1f batched commands/frame=%.1f "
+            "repeated texture binds skipped/frame=%.1f",
+            double(gta4::gpu_pass::batches_sent.exchange(0)) / frames,
+            double(gta4::gpu_pass::batched_commands.exchange(0)) / frames,
+            double(g_repeated_texture_binds.exchange(0)) / frames);
+      }
       __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
                           "gta4-title-profile: normal frames=%llu avg cpu=%.1fms slow frames=%llu "
                           "| top ms/frame:%s",

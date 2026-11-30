@@ -492,6 +492,16 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     uint32_t index_count = 0;
   };
 
+  // A later shadow drawable appended to a staged batch leader
+  // (gta4_native_shadow_batch_segments): its world matrices (c0-c15) and its
+  // meshes. The render worker turns each into a command of its own (the
+  // leader's state with these constants), right after the leader.
+  struct NativeBatchSegment {
+    std::array<uint8_t, 256> vertex_constants{};
+    std::vector<NativeBatchDraw> draws;
+    uint64_t draw_id = 0;
+  };
+
   struct NativeCommand {
     // User-provided so pool construction does not zero the whole ~3 KB
     // command before running the member initializers below.
@@ -548,6 +558,8 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     std::shared_ptr<const NativePipelineState> pipeline_state;
     std::shared_ptr<const NativeBufferResource> index_buffer;
     std::shared_ptr<const std::vector<NativeBatchDraw>> batch_extras;
+    // Producer-owned while the command is staged; the worker expands it.
+    std::shared_ptr<std::vector<NativeBatchSegment>> batch_segments;
     NativeTextureImage* temporal_scene_binding = nullptr;
     // Hash of the texture inputs PrepareFrameTextures compares between draws
     // (used mask; per used stage the pipeline's texture handle, the texture
@@ -2094,6 +2106,13 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::shared_ptr<NativeCommand> producer_batch_template_;
   // The next batched shadow draw's further draws (gta4_native_shadow_batch_draws).
   std::shared_ptr<const std::vector<NativeBatchDraw>> producer_batch_extras_;
+  // The staged shadow batch draw later drawables may append to, and what an
+  // appended drawable must share with it (command_capture_mutex_).
+  NativeCommand* producer_batch_leader_ = nullptr;
+  uint32_t producer_batch_leader_device_ = 0;
+  uint32_t producer_batch_leader_declaration_ = 0;
+  uint32_t producer_batch_leader_stride_ = 0;
+  LightingContext producer_batch_leader_lighting_{};
   // Replay census (gta4_native_capture_timing, every 8th frame): for each
   // indexed draw, keyed by its index buffer, range, base vertex and its
   // ordinal among equal keys in the frame, what changed since that draw was

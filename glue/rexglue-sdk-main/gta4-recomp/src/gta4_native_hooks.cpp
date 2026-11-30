@@ -2653,6 +2653,7 @@ void RegisterNativeVirtualResource(uint32_t resource, VirtualResourceKind kind, 
 uint64_t NextNativeHookDiagnosticCall(std::atomic<uint64_t>& counter);
 
 bool QueryNativeDeviceCapabilities(DeviceCapabilitiesResult& result) {
+  gta4::gpu_pass::FlushBatch();
   QueryDeviceCapabilitiesCommand command{};
   if (auto* graphics = GetNativeGraphicsSystem()) {
     return graphics->ExecuteTitleCommand(kTitleId, kTitleCommandAbi, &command, sizeof(command),
@@ -2678,6 +2679,7 @@ bool QueryNativeTemporalUpscaler(uint32_t output_width, uint32_t output_height,
   command.output_width = output_width;
   command.output_height = output_height;
   command.sequence = sequence;
+  gta4::gpu_pass::FlushBatch();
   if (auto* graphics = GetNativeGraphicsSystem()) {
     return graphics->ExecuteTitleCommand(kTitleId, kTitleCommandAbi, &command, sizeof(command),
                                          &result, sizeof(result));
@@ -3825,6 +3827,7 @@ class ScopedRenderPhaseMarker {
 
 template <typename Command, typename Result>
 bool ExecuteNativeCommand(const Command& command, Result& result) {
+  gta4::gpu_pass::FlushBatch();
   if (auto* graphics = GetNativeGraphicsSystem()) {
     if constexpr (std::is_same_v<Command, TextureLockCommand>) {
       if (TvDetailActive()) {
@@ -6166,6 +6169,11 @@ extern "C" void sub_828E0048(PPCContext& ctx, uint8_t* base) {
   __imp__sub_828E0048(ctx, base);
 }
 
+REXCVAR_DEFINE_BOOL(gta4_native_skip_repeated_texture_binds, true, "GTA IV/Graphics/Native Renderer",
+                    "Skip a texture bind that sets the texture and sampler words a stage already "
+                    "holds (no device change, no capture command)");
+std::atomic<uint64_t> g_repeated_texture_binds{0};
+
 extern "C" void sub_82A44B78(PPCContext& ctx, uint8_t* base) {
   if (!IsNativeMode()) {
     __imp__sub_82A44B78(ctx, base);
@@ -6184,6 +6192,7 @@ extern "C" void sub_82A44B78(PPCContext& ctx, uint8_t* base) {
   const uint32_t previous = LoadU32(base, slot);
   std::array<uint32_t, 6> source_descriptor{};
   std::array<uint32_t, 6> final_fetch{};
+  bool repeated = false;
   if (texture) {
     const uint32_t fetch = device + kTextureFetchBase + stage * 24;
     for (size_t index = 0; index < source_descriptor.size(); ++index) {
@@ -6208,6 +6217,17 @@ extern "C" void sub_82A44B78(PPCContext& ctx, uint8_t* base) {
     word16 = (word16 & 0xFFFFFC3F) | ((upper_mip << 6) & 0x3C0);
     word20 = (word20 & 0xFFFFFE00) | (LoadU32(base, fetch + 20) & 0x000001FF);
 
+    // The same texture with the same fetch words as bound already: the device
+    // keeps its state, and the capture has this binding.
+    repeated = texture == previous && !g_vector_font_id &&
+               REXCVAR_GET(gta4_native_skip_repeated_texture_binds) &&
+               LoadU32(base, fetch) == word0 && LoadU32(base, fetch + 4) == word4 &&
+               LoadU32(base, fetch + 8) == word8 && LoadU32(base, fetch + 12) == word12 &&
+               LoadU32(base, fetch + 16) == word16 && LoadU32(base, fetch + 20) == word20;
+    if (repeated) {
+      g_repeated_texture_binds.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     StoreU32(base, fetch, word0);
     StoreU32(base, fetch + 4, word4);
     StoreU32(base, fetch + 8, word8);

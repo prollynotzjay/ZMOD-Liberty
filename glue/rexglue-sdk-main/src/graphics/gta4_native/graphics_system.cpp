@@ -312,6 +312,12 @@ REXCVAR_DEFINE_BOOL(gta4_native_shadow_batch_draws, true, "GTA IV/Graphics/Nativ
                     "layout are captured once, as that draw plus their own vertex and index "
                     "buffers, and recorded with its state (each drawable's draws share their "
                     "matrices, shaders and state); off captures every draw and its vertex input");
+REXCVAR_DEFINE_BOOL(gta4_native_shadow_batch_segments, true, "GTA IV/Graphics/Native Renderer",
+                    "With shadow batch draws: a shadow drawable whose only change from the "
+                    "previous one is its world matrices (c0-c15) and whose meshes share that "
+                    "one's vertex layout is appended to it (its matrices and buffers only) "
+                    "instead of being captured; the render worker makes it a command with those "
+                    "matrices");
 REXCVAR_DEFINE_BOOL(gta4_native_shadow_batch_reuse, false, "GTA IV/Graphics/Native Renderer",
                     "Native draw path mode 5: capture a shadow batch's first mesh in full and "
                     "copy it for the drawable's other meshes, swapping only their vertex and "
@@ -804,6 +810,9 @@ std::atomic<uint64_t> g_indexed_draws_merged{0};
 // Shadow batch extras recorded with their leader's state, and those that failed.
 std::atomic<uint64_t> g_batch_extras_recorded{0};
 std::atomic<uint64_t> g_batch_extras_failed{0};
+// Appended shadow drawables the render worker made commands of, and failures.
+std::atomic<uint64_t> g_batch_segments_expanded{0};
+std::atomic<uint64_t> g_batch_segments_failed{0};
 std::atomic<uint64_t> g_draw_state_kept{0};
 std::atomic<uint64_t> g_resolve_swaps_planned{0}, g_resolve_swaps_fast{0};
 std::atomic<uint64_t> g_present_from_surface{0};
@@ -4354,6 +4363,16 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     }
     if (!keeps) producer_shadow_template_.valid = false;
   }
+  if (producer_batch_leader_ && title_command_size >= sizeof(CommandHeader)) {
+    CommandHeader peek{};
+    std::memcpy(&peek, title_command, sizeof(peek));
+    const bool keeps = peek.type == CommandType::kSetVertexStream ||
+                       peek.type == CommandType::kSetIndexBuffer ||
+                       peek.type == CommandType::kSetVertexDeclaration ||
+                       peek.type == CommandType::kRegisterVertexDeclaration ||
+                       peek.type == CommandType::kTemporalUpdate;
+    if (!keeps) producer_batch_leader_ = nullptr;
+  }
   if (!phone_envelope && !tv_envelope && !fire_envelope && !profile_transport &&
       REXCVAR_GET(gta4_native_coalesce_state_commands) &&
       CoalesceStateCommand(title_command, title_command_size)) {
@@ -4564,6 +4583,23 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
       t.window_begin = now;
     }
   }
+  if (dispatch_header.type == CommandType::kCommandBatch) {
+    // The title's state commands and the draw they lead to, under one lock.
+    const auto* bytes = static_cast<const uint8_t*>(title_command);
+    size_t offset = sizeof(CommandHeader);
+    bool accepted = true;
+    while (offset + sizeof(CommandHeader) <= title_command_size) {
+      CommandHeader inner{};
+      std::memcpy(&inner, bytes + offset, sizeof(inner));
+      if (inner.size < sizeof(CommandHeader) || inner.size > title_command_size - offset ||
+          inner.type == CommandType::kCommandBatch) {
+        return false;
+      }
+      accepted &= process(bytes + offset, inner.size);
+      offset += (size_t(inner.size) + 7) & ~size_t(7);
+    }
+    return accepted;
+  }
   if (dispatch_header.type != CommandType::kDrawShadowBatch) {
     return process(title_command, title_command_size);
   }
@@ -4574,6 +4610,57 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   const auto& batch = *static_cast<const DrawShadowBatchCommand*>(title_command);
   const uint32_t count = std::min(batch.entry_count, kShadowBatchCapacity);
   bool accepted = true;
+  // A drawable that differs from the staged leader's only in its world
+  // matrices: append its matrices and buffers to the leader.
+  constexpr size_t kMaximumBatchSegments = 256;
+  if (count && producer_batch_leader_ && REXCVAR_GET(gta4_native_shadow_batch_draws) &&
+      REXCVAR_GET(gta4_native_shadow_batch_segments) &&
+      !REXCVAR_GET(gta4_native_shadow_batch_reuse) && !staged_draw_commands_.empty() &&
+      staged_draw_commands_.back().get() == producer_batch_leader_ &&
+      batch.device == producer_batch_leader_device_ && producer_skipped_dirty_device_ != batch.device &&
+      std::memcmp(&batch.lighting, &producer_batch_leader_lighting_, sizeof(batch.lighting)) == 0 &&
+      (!producer_batch_leader_->batch_segments ||
+       producer_batch_leader_->batch_segments->size() < kMaximumBatchSegments)) {
+    // Only c0-c15 (vertex constant groups 0-3, the mask's top bits) and the
+    // meshes' own vertex input may have changed since the leader.
+    const auto& words = batch.dirty_state.words;
+    bool appendable = !(uint64_t(words[0]) & ~uint64_t(0xF000000000000000ull)) && !words[1] &&
+                      !(uint64_t(words[2]) & ~uint64_t(0x00080000)) &&
+                      !(uint64_t(words[3]) & ~uint64_t(0x1)) && !words[4];
+    for (uint32_t index = 0; appendable && index < count; ++index) {
+      appendable = batch.entries[index].declaration == producer_batch_leader_declaration_ &&
+                   batch.entries[index].stride == producer_batch_leader_stride_ &&
+                   batch.entries[index].index_count;
+    }
+    const uint8_t* device_memory =
+        appendable ? memory_->TranslateVirtual<const uint8_t*>(batch.device) : nullptr;
+    if (device_memory) {
+      NativeBatchSegment segment;
+      std::memcpy(segment.vertex_constants.data(), device_memory + kVertexConstantsOffset,
+                  segment.vertex_constants.size());
+      segment.draw_id = batch.draw_id;
+      segment.draws.reserve(count);
+      for (uint32_t index = 0; index < count; ++index) {
+        const ShadowBatchEntry& entry = batch.entries[index];
+        auto vertex_buffer = CaptureBufferResource(entry.vertex_buffer);
+        auto index_buffer = CaptureBufferResource(entry.index_buffer);
+        if (!vertex_buffer || !index_buffer) break;
+        segment.draws.push_back({std::move(vertex_buffer), std::move(index_buffer),
+                                 entry.primitive_type, entry.index_count});
+      }
+      if (segment.draws.size() == count) {
+        auto& segments = producer_batch_leader_->batch_segments;
+        if (!segments) segments = std::make_shared<std::vector<NativeBatchSegment>>();
+        segments->push_back(std::move(segment));
+        if (capture_timing) {
+          producer_capture_timing_.batch_draws += count;
+          producer_capture_timing_.batch_clones += count;
+        }
+        return true;
+      }
+    }
+  }
+  producer_batch_leader_ = nullptr;
   uint32_t previous_stride = UINT32_MAX;
   const bool batch_reuse = REXCVAR_GET(gta4_native_shadow_batch_reuse) &&
                            REXCVAR_GET(gta4_native_stage_draw_commands);
@@ -4682,6 +4769,23 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     producer_batch_capture_ = false;
     producer_explicit_input_ = {};
     producer_batch_extras_.reset();
+    producer_batch_leader_ = nullptr;
+    if (REXCVAR_GET(gta4_native_shadow_batch_segments) && batch_draws &&
+        !staged_draw_commands_.empty()) {
+      NativeCommand* tail = staged_draw_commands_.back().get();
+      DrawIndexedPrimitiveCommand staged{};
+      if (tail->type == CommandType::kDrawIndexedPrimitive &&
+          tail->bytes.size() >= sizeof(staged)) {
+        std::memcpy(&staged, tail->bytes.data(), sizeof(staged));
+        if (staged.draw_id == draw.draw_id) {
+          producer_batch_leader_ = tail;
+          producer_batch_leader_device_ = batch.device;
+          producer_batch_leader_declaration_ = entry.declaration;
+          producer_batch_leader_stride_ = entry.stride;
+          producer_batch_leader_lighting_ = batch.lighting;
+        }
+      }
+    }
     index = group_end - 1;
   }
   return accepted;
@@ -8378,7 +8482,8 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                                   "kept-state=%.1f "
                                   "resolve-swaps=%.1f/%.1f present-from-surface=%.2f "
                                   "materialize draw/clear/rclear/other=%.1f/%.1f/%.1f/%.1f skipped=%.1f "
-                                  "indexed-merged=%.1f batch-extras=%.1f batch-extras-failed=%.1f",
+                                  "indexed-merged=%.1f batch-extras=%.1f batch-extras-failed=%.1f "
+                                  "batch-segments=%.1f batch-segments-failed=%.1f",
                                   g_invisible_draws_skipped.exchange(0) / 120.0,
                                   g_repeated_clears_skipped.exchange(0) / 120.0,
                                   g_water_reflections_skipped.exchange(0) / 120.0,
@@ -8398,7 +8503,9 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                                   g_materializations_skipped.exchange(0) / 120.0,
                                   g_indexed_draws_merged.exchange(0) / 120.0,
                                   g_batch_extras_recorded.exchange(0) / 120.0,
-                                  g_batch_extras_failed.exchange(0) / 120.0);
+                                  g_batch_extras_failed.exchange(0) / 120.0,
+                                  g_batch_segments_expanded.exchange(0) / 120.0,
+                                  g_batch_segments_failed.exchange(0) / 120.0);
               {
                 std::string a2, a11;
                 for (uint32_t i = 0; i < g_resolve_swap_rejects.size(); ++i) {
@@ -8561,7 +8668,64 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
           TryPrewarmDrawPipeline(command);
         }
         if (command.phone_trace) TracePhoneNativeCommand("worker-finalized", command);
+        const auto batch_segments = std::move(command.batch_segments);
+        const NativeCommand* const batch_leader = command_owner.get();
         retain_assembled(command_owner, true);
+        if (batch_segments && batch_leader->type == CommandType::kDrawIndexedPrimitive &&
+            batch_leader->bytes.size() >= sizeof(DrawIndexedPrimitiveCommand)) {
+          const uint32_t device = CommandDevice(batch_leader->type, batch_leader->bytes.data());
+          for (const NativeBatchSegment& segment : *batch_segments) {
+            if (segment.draws.empty()) continue;
+            auto segment_owner = native_command_pool_.Make();
+            NativeCommand& copy = *segment_owner;
+            copy = *batch_leader;
+            copy.batch_segments.reset();
+            copy.pending_state.clear();
+            DrawIndexedPrimitiveCommand draw{};
+            std::memcpy(&draw, copy.bytes.data(), sizeof(draw));
+            draw.primitive_type = segment.draws[0].primitive_type;
+            draw.index_count = segment.draws[0].index_count;
+            draw.start_index = 0;
+            draw.base_vertex = 0;
+            draw.draw_id = segment.draw_id;
+            std::memcpy(copy.bytes.data(), &draw, sizeof(draw));
+            copy.vertex_buffers[0] = segment.draws[0].vertex_buffer;
+            copy.index_buffer = segment.draws[0].index_buffer;
+            copy.batch_extras =
+                segment.draws.size() > 1
+                    ? std::make_shared<const std::vector<NativeBatchDraw>>(segment.draws.begin() + 1,
+                                                                           segment.draws.end())
+                    : nullptr;
+            // Only c0-c15 change: one vertex constant range, nothing else.
+            auto& vertex = copy.shader_constant_delta.vertex_constants;
+            vertex.ranges.clear();
+            vertex.payload.assign(segment.vertex_constants.begin(), segment.vertex_constants.end());
+            vertex.complete_snapshot = false;
+            vertex.ranges.push_back({0, 0, uint32_t(segment.vertex_constants.size())});
+            auto& pixel = copy.shader_constant_delta.pixel_constants;
+            pixel.ranges.clear();
+            pixel.payload.clear();
+            pixel.complete_snapshot = false;
+            copy.shader_constant_delta.booleans_present = false;
+            copy.shader_constant_delta.compare_snapshot = false;
+            copy.dirty_components = DirtyStateComponentBit(DirtyStateComponent::kVertexConstants);
+            copy.captured_vertex_constants_hash = 0;
+            copy.captured_pixel_constants_hash = 0;
+            copy.vertex_constants_upload_hash = 0;
+            copy.pixel_constants_upload_hash = 0;
+            copy.vertex_constants_upload_bytes = 0;
+            copy.pixel_constants_upload_bytes = 0;
+            copy.worker_vertex_constants_offset = 0;
+            copy.worker_pixel_constants_offset = 0;
+            copy.worker_ring_serial = 0;
+            if (!ApplyShaderConstantDelta(copy, device) || !SnapshotDrawConstants(copy, device)) {
+              g_batch_segments_failed.fetch_add(1, std::memory_order_relaxed);
+              continue;
+            }
+            g_batch_segments_expanded.fetch_add(1, std::memory_order_relaxed);
+            retain_assembled(segment_owner, true);
+          }
+        }
         startup_present_follows_texture_lock_flush = false;
         break;
       }

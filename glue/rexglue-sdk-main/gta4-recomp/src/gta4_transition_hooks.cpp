@@ -381,12 +381,18 @@ void Record(uint8_t* base, const Pending& pending, uint64_t draws, uint64_t tick
 
 }  // namespace
 
+REXCVAR_DEFINE_BOOL(gta4_native_submit_batch, true, "GTA IV/Graphics/Native Renderer",
+                    "While a draw list runs, send each draw's state commands (shaders, textures, "
+                    "render states, vertex input) to the capture together with the draw, in one "
+                    "call under one lock, instead of one call each");
+
 extern "C" void sub_821BB2D0(PPCContext& ctx, uint8_t* base) {
   // This is the real deferred-DC execution boundary. The producer's phase
   // scope may have ended long before this list runs on the consuming thread.
   const gta4::gpu_pass::ScopedExecutedList gpu_pass_scope(
       ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r13.u32,
       [base](uint32_t address) { return ReadGuestWordChecked(base, address); });
+  const gta4::gpu_pass::ScopedSubmitBatch submit_batch(REXCVAR_GET(gta4_native_submit_batch));
   const bool census_enabled = REXCVAR_GET(gta4_draw_list_census);
   census::Pending census_list;
   if (census_enabled)

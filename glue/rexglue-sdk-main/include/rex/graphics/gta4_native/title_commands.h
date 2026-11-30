@@ -51,6 +51,9 @@ enum class CommandType : uint32_t {
   kQueryTemporalUpscaler,
   // Native draw path mode 5: one shadow drawable's indexed draws in one command.
   kDrawShadowBatch,
+  // Several title commands in one submission (gta4_native_submit_batch): the
+  // header, then each command with its own header, each at an 8-byte offset.
+  kCommandBatch,
 };
 
 enum class ReflectionFamily : uint32_t {

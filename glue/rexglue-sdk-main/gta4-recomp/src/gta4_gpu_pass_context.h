@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <utility>
+#include <vector>
 #include <rex/diagnostics/policy.h>
 #include <rex/graphics/gta4_native/gpu_pass_origin.h>
 #include <rex/graphics/gta4_native/title_commands.h>
@@ -38,6 +39,50 @@ inline void CountSubmittedDraw(const void* command,size_t size){
      header.type==CommandType::kDrawIndexedPrimitive)++submitted_draws;
 }
 inline std::atomic<uint64_t> next_scope{1},unresolved_scopes{0},conflicting_scopes{0},oversized_envelopes{0};
+// Submission batching (gta4_native_submit_batch): while a draw list runs on
+// this thread, state commands wait here and go to the capture together with
+// the draw that follows them, under one lock and one call. Anything else
+// sends them first, so the capture sees every command in the same order. A
+// draw's capture reads the device's registers, which is why every draw ends a
+// batch at once: later state writes must not reach an earlier draw.
+inline thread_local int batch_depth=0;
+inline thread_local std::vector<uint8_t> batch_bytes;
+inline thread_local void* batch_graphics=nullptr;
+inline thread_local bool (*batch_send)(void*,const void*,size_t)=nullptr;
+inline std::atomic<uint64_t> batches_sent{0},batched_commands{0};
+inline bool FlushBatch(){
+  if(batch_bytes.empty())return true;
+  rex::graphics::gta4_native::CommandHeader header{uint32_t(batch_bytes.size()),
+      rex::graphics::gta4_native::CommandType::kCommandBatch};
+  std::memcpy(batch_bytes.data(),&header,sizeof(header));
+  const bool ok=batch_send&&batch_send(batch_graphics,batch_bytes.data(),batch_bytes.size());
+  batch_bytes.clear();
+  batches_sent.fetch_add(1,std::memory_order_relaxed);
+  return ok;
+}
+inline bool BatchedStateCommand(rex::graphics::gta4_native::CommandType type){
+  using rex::graphics::gta4_native::CommandType;
+  return type==CommandType::kSetRenderState||type==CommandType::kSetPixelShader||
+         type==CommandType::kSetVertexShader||type==CommandType::kSetVertexDeclaration||
+         type==CommandType::kSetTexture||type==CommandType::kSetVertexStream||
+         type==CommandType::kSetIndexBuffer;
+}
+inline void AppendBatched(const void* command,size_t size){
+  if(batch_bytes.empty())batch_bytes.resize(sizeof(rex::graphics::gta4_native::CommandHeader));
+  const size_t at=batch_bytes.size();
+  batch_bytes.resize(at+((size+7)&~size_t(7)));
+  std::memcpy(batch_bytes.data()+at,command,size);
+  batched_commands.fetch_add(1,std::memory_order_relaxed);
+}
+// A draw list running on this thread: batching on for its commands.
+class ScopedSubmitBatch {
+ public:
+  explicit ScopedSubmitBatch(bool on):on_(on){if(on_)++batch_depth;}
+  ~ScopedSubmitBatch(){if(on_&&!--batch_depth)FlushBatch();}
+  ScopedSubmitBatch(const ScopedSubmitBatch&)=delete;
+  ScopedSubmitBatch& operator=(const ScopedSubmitBatch&)=delete;
+ private:bool on_;
+};
 inline bool Enabled(){
   static const bool markers=[] {const char* p=std::getenv("REX_GTA4_GPU_PASS_MARKERS");return p&&std::strcmp(p,"1")==0;}();
   return temporal_inputs.load(std::memory_order_relaxed)||markers||rex::diagnostics::IsEnabled(rex::diagnostics::Category::kNativeProfiler);
@@ -66,7 +111,27 @@ bool Submit(Graphics* graphics,uint32_t abi,const void* command,size_t size){
   using namespace rex::graphics::gta4_native;
   if(!graphics)return false;
   CountSubmittedDraw(command,size);
-  if(!Enabled())return graphics->SubmitTitleCommand(kTitleId,abi,command,size);
+  if(!Enabled()){
+    CommandHeader header{};
+    if(size>=sizeof(header))std::memcpy(&header,command,sizeof(header));
+    if(batch_depth>0&&abi==kTitleCommandAbi&&size>=sizeof(header)&&size<=0x4000){
+      const bool draw=header.type==CommandType::kDrawPrimitive||
+                      header.type==CommandType::kDrawPrimitiveUp||
+                      header.type==CommandType::kDrawIndexedPrimitive;
+      if(BatchedStateCommand(header.type)||(draw&&!batch_bytes.empty())){
+        batch_graphics=graphics;
+        batch_send=[](void* g,const void* bytes,size_t n){
+          return static_cast<Graphics*>(g)->SubmitTitleCommand(kTitleId,kTitleCommandAbi,bytes,n);
+        };
+        AppendBatched(command,size);
+        if(draw||batch_bytes.size()>=0x10000)return FlushBatch();
+        return true;
+      }
+    }
+    FlushBatch();
+    return graphics->SubmitTitleCommand(kTitleId,abi,command,size);
+  }
+  FlushBatch();
   std::array<uint8_t,4096> storage;
   const size_t packed=PackGpuPassEnvelope(storage,command,size,abi,current);
   if(!packed){++oversized_envelopes;return graphics->SubmitTitleCommand(kTitleId,abi,command,size);}

@@ -426,3 +426,23 @@ the frame rate falls.
   second, **~3.5 ms per frame hot (~2.5 cool)**, not the full 7 ms. The rest
   needs step 3b: batching across drawables, each with its own c0-c15, which
   the render worker must apply per extra.
+- **Step 3b:** a shadow drawable whose only change from the previous one is
+  c0-c15 (dirty words checked) and whose meshes share the staged leader's
+  vertex layout is appended to the leader (its 256 bytes of matrices and its
+  buffers). The render worker expands each appended drawable into a command
+  of its own: the leader's processed state with that constant delta applied
+  to the canonical bank, in order, so the bank ends where the device does.
+- **Steps 1, 2 and 4 as built:** the RAGE material layer turned out thin; the
+  cost under it is our own hooks and one capture call (and lock) per state
+  command. So while a draw list runs, the render thread's state commands wait
+  and go to the capture with the draw they lead to, as one `kCommandBatch`
+  under one lock (`gta4_native_submit_batch`); a draw always ends a batch,
+  because a draw's capture reads the device registers. This covers every
+  phase (G-buffer, scene, reflections, lights, 2D). Repeated texture binds
+  (same texture and fetch words on a stage) are skipped
+  (`gta4_native_skip_repeated_texture_binds`). A native port of the pass
+  apply (Rust `apply_pass`) would save only its own ~0.9 µs per evaluation
+  (~0.5 ms a frame); left for after these are measured.
+- **Step 5:** not built. The title profiler now logs every busy thread's CPU
+  per frame (`gta4-title-profile: threads`), which says whether the recorder,
+  the render worker or the update thread limits next.

@@ -812,6 +812,23 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_native_shadow_batch_draws"},
                     new String[] {"Default", "On", "Off"},
                     new String[] {"true", "false"}),
+            new GraphicsSetting("Shadow batch across drawables",
+                    "Shadows: a drawable that differs from the one before only in its position "
+                            + "is added to that one's draw (its matrices and buffers only). Less CPU time",
+                    new String[] {"gta4_native_shadow_batch_segments"},
+                    new String[] {"Default", "On", "Off"},
+                    new String[] {"true", "false"}),
+            new GraphicsSetting("Batch draw submission",
+                    "Each draw's state changes go to the renderer together with the draw, in one "
+                            + "call, instead of one call each. Less CPU time",
+                    new String[] {"gta4_native_submit_batch"},
+                    new String[] {"Default", "On", "Off"},
+                    new String[] {"true", "false"}),
+            new GraphicsSetting("Skip repeated texture binds",
+                    "Skip binding a texture a stage already holds with the same settings",
+                    new String[] {"gta4_native_skip_repeated_texture_binds"},
+                    new String[] {"Default", "On", "Off"},
+                    new String[] {"true", "false"}),
             new GraphicsSetting("Shadow batch reuse",
                     "Shadows: capture a drawable's first mesh in full and reuse it for the "
                     + "drawable's other meshes (same matrices and state). Less CPU time",
@@ -984,6 +1001,9 @@ public class LauncherActivity extends Activity {
             case "Capture declared streams":
             case "Mesh checks":
             case "Shadow batch draws":
+            case "Shadow batch across drawables":
+            case "Batch draw submission":
+            case "Skip repeated texture binds":
             case "Shadow batch reuse":
             case "Reuse pipeline state":
                 return 1;
