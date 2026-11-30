@@ -5,6 +5,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -206,6 +207,13 @@ struct TimedCalls {
 };
 TimedCalls end_fence;
 std::unordered_map<uint64_t, TimedCalls> callbacks;  // phase << 32 | target
+// Material evaluations per kind (rigid, posed) and phase; keys are the
+// distinct (material, model, mesh index) seen in the window.
+struct MaterialEvals {
+  uint64_t calls = 0, ticks = 0, draws = 0, commands = 0;
+  std::unordered_set<uint64_t> keys;
+};
+std::array<std::array<MaterialEvals, kPhases + 1>, 2> material_evals{};
 uint64_t window_begin = 0;
 
 Pending Walk(uint8_t* base, uint32_t arena, uint32_t offset, uint32_t end_token, uint32_t ordinal,
@@ -302,6 +310,30 @@ void Record(uint8_t* base, const Pending& pending, uint64_t draws, uint64_t tick
     REXLOG_INFO("gta4-dl-census: callback phase={} target={:08X} calls/s={:.1f} ms/s={:.1f}",
                 phase == UINT32_MAX ? -1 : int(phase), uint32_t(key), timed.calls / seconds,
                 double(ticks) * ms_per_tick / seconds);
+  }
+  {
+    uint64_t total_calls = 0, total_ticks = 0;
+    for (uint32_t kind = 0; kind < 2; ++kind) {
+      for (uint32_t index = 0; index <= kPhases; ++index) {
+        const MaterialEvals& m = material_evals[kind][index];
+        if (!m.calls) continue;
+        total_calls += m.calls;
+        total_ticks += m.ticks;
+        REXLOG_INFO("gta4-dl-census: material-eval kind={} phase={}({}) calls/s={:.0f} "
+                    "ms/s={:.1f} us/call={:.2f} draws/s={:.0f} state-cmds/s={:.0f} keys={} "
+                    "calls/key={:.1f}",
+                    kind ? "posed" : "rigid", index == kPhases ? -1 : int(index),
+                    index == kPhases ? "unknown" : rex::graphics::gta4_native::RetailGpuPassName(index),
+                    m.calls / seconds, double(m.ticks) * ms_per_tick / seconds,
+                    1000.0 * double(m.ticks) * ms_per_tick / double(m.calls), m.draws / seconds,
+                    double(m.commands - std::min(m.commands, m.draws)) / seconds, m.keys.size(),
+                    double(m.calls) / double(std::max<size_t>(1, m.keys.size())));
+      }
+    }
+    REXLOG_INFO("gta4-dl-census: material-eval total calls/s={:.0f} ms/s={:.1f}",
+                total_calls / seconds, double(total_ticks) * ms_per_tick / seconds);
+    for (auto& kind : material_evals)
+      for (MaterialEvals& m : kind) m = {};
   }
   end_fence = {};
   callbacks.clear();
@@ -401,6 +433,18 @@ void NoteModelDraw(uint32_t path, uint32_t override_shader, uint32_t caller) {
 void NoteOverrideSet(uint32_t shader, uint32_t caller) {
   std::lock_guard lock(census::mutex);
   ++census::model_draws[{census::current_phase, 2, shader, caller}];
+}
+void NoteMaterialEval(uint32_t kind, uint32_t material, uint32_t model, uint32_t index,
+                      uint64_t draws, uint64_t commands, uint64_t ticks) {
+  const uint32_t phase = census::current_phase < census::kPhases ? census::current_phase
+                                                                 : census::kPhases;
+  std::lock_guard lock(census::mutex);
+  census::MaterialEvals& m = census::material_evals[kind & 1][phase];
+  ++m.calls;
+  m.ticks += ticks;
+  m.draws += draws;
+  m.commands += commands;
+  m.keys.insert((uint64_t{material} << 32) ^ (uint64_t{model} << 8) ^ index);
 }
 }  // namespace gta4::draw_census
 

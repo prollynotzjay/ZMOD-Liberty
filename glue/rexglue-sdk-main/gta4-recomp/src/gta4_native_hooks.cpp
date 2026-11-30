@@ -24,6 +24,7 @@
 #include <fmt/format.h>
 #include <xxhash.h>
 
+#include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/diagnostics/policy.h>
 #include <rex/graphics/gta4_native/anti_aliasing_policy.h>
@@ -4679,7 +4680,47 @@ extern "C" void sub_828C64C8(PPCContext& ctx, uint8_t* base) {
   __imp__sub_828C64C8(ctx, base);
 }
 
+namespace {
+// Times one material evaluation for the draw-list census (outermost only).
+class MaterialEvalCensus {
+ public:
+  MaterialEvalCensus(uint32_t kind, const PPCContext& ctx)
+      : active_(depth_ == 0 && gta4::draw_census::Enabled()), kind_(kind) {
+    ++depth_;
+    if (!active_) return;
+    material_ = ctx.r3.u32;
+    model_ = ctx.r4.u32;
+    index_ = ctx.r5.u32;
+    draws_ = gta4::gpu_pass::submitted_draws;
+    commands_ = gta4::gpu_pass::submitted_commands;
+    begin_ = rex::chrono::Clock::QueryHostTickCount();
+  }
+  ~MaterialEvalCensus() {
+    --depth_;
+    if (!active_) return;
+    gta4::draw_census::NoteMaterialEval(
+        kind_, material_, model_, index_, gta4::gpu_pass::submitted_draws - draws_,
+        gta4::gpu_pass::submitted_commands - commands_,
+        rex::chrono::Clock::QueryHostTickCount() - begin_);
+  }
+  MaterialEvalCensus(const MaterialEvalCensus&) = delete;
+  MaterialEvalCensus& operator=(const MaterialEvalCensus&) = delete;
+
+ private:
+  static inline thread_local uint32_t depth_ = 0;
+  bool active_;
+  uint32_t kind_, material_ = 0, model_ = 0, index_ = 0;
+  uint64_t draws_ = 0, commands_ = 0, begin_ = 0;
+};
+}  // namespace
+
+extern "C" void sub_828C66E8(PPCContext& ctx, uint8_t* base) {
+  MaterialEvalCensus census(1, ctx);
+  __imp__sub_828C66E8(ctx, base);
+}
+
 extern "C" void sub_828C6620(PPCContext& ctx, uint8_t* base) {
+  MaterialEvalCensus census(0, ctx);
   ScopedFireMaterial fire_scope(ctx, base);
   TraceKnownOffscreenTransformTransition("offscreen-transition-material-list-render", ctx, base,
                                          __imp__sub_828C6620);

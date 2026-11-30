@@ -27,9 +27,12 @@ inline std::atomic<bool> temporal_inputs{false};
 // Draws submitted on this thread (the draw-list census reads the difference
 // across one list's execution).
 inline thread_local uint64_t submitted_draws=0;
+// Every command submitted on this thread (draws and state).
+inline thread_local uint64_t submitted_commands=0;
 inline void CountSubmittedDraw(const void* command,size_t size){
   using rex::graphics::gta4_native::CommandHeader;using rex::graphics::gta4_native::CommandType;
   if(!command||size<sizeof(CommandHeader))return;
+  ++submitted_commands;
   CommandHeader header;std::memcpy(&header,command,sizeof(header));
   if(header.type==CommandType::kDrawPrimitive||header.type==CommandType::kDrawPrimitiveUp||
      header.type==CommandType::kDrawIndexedPrimitive)++submitted_draws;

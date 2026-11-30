@@ -458,3 +458,25 @@ default until a step passes both the PC compare and a phone run.
 | Shadow casters native (step 3) | ~20 ms | ~16 ms | 30 FPS, fewer drops |
 | + opaque scenery native (step 4) | ~12 ms | ~11 ms | 40 FPS steady |
 | + long tail (step 5) | ~8-10 ms | ~8-10 ms | 60 FPS in most places; heat becomes the limit |
+
+## Step 4, slice 0: sizing the drawable-level path (2026-11-30)
+
+**The hook point, from both references.**
+- The Rust rewrite's notes (`rust/docs/rendering/drawlists.md`, `visibility.md`) give the per-entity chain:
+  - `0x821DC030` (list, bucket) calls `0x821DB3C0` for each entity.
+  - `0x822B5688` / `0x822B5590` queue the 96-byte "drawable + matrix" command `0x822AFE98`.
+  - On the render thread, that command's run `0x822ACC60` calls `0x822B53B0`, which walks the LODs and mesh groups.
+  - Each mesh group is drawn by the material evaluation `0x828C6620` (rigid) or `0x828C66E8` (posed).
+- Upstream's `gta4_scene_models.inc` (`effc58146`) replaces the drawable and model loops (`0x828D41A8`, `0x828C4338`, `0x828C4578`) natively. It keeps the material evaluation as the unit of work.
+- So the material evaluation is where a native draw replaces the game's shader setup, its state commands and the capture's per-draw validation.
+
+**What this build measures** (draw-list census, Debug Log runs): `gta4-dl-census: material-eval` lines, per kind and phase:
+- calls/s;
+- ms/s inclusive of capture;
+- µs per call;
+- draws/s and state commands/s inside;
+- distinct (material, model, mesh) keys per 10 s, and calls per key.
+
+**How to read it.**
+- The material-eval ms/s, against the phase's list ms/s, is the most step 4 can save in that phase.
+- Calls per key says how cacheable the work is. A high value means the same meshes repeat across frames, so a per-key cache of the resolved draw (shader, textures, buffers, material constants) pays off.

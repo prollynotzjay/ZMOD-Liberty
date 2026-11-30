@@ -11,4 +11,9 @@ bool Enabled();
 // path: 0 = normal drawable draw (sub_828D41A8), 1 = override path (sub_828CC1A0).
 void NoteModelDraw(uint32_t path, uint32_t override_shader, uint32_t caller);
 void NoteOverrideSet(uint32_t shader, uint32_t caller);
+// One material evaluation (kind 0 = rigid sub_828C6620, 1 = posed sub_828C66E8):
+// the game's shader setup and draw of one mesh group, timed inclusive of the
+// capture of what it submits. Sizes the drawable-level native path (step 4).
+void NoteMaterialEval(uint32_t kind, uint32_t material, uint32_t model, uint32_t index,
+                      uint64_t draws, uint64_t commands, uint64_t ticks);
 }  // namespace gta4::draw_census
