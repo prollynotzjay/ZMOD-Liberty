@@ -666,6 +666,12 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_aim_assist_strength"},
                     new String[] {"Default", "Light", "Medium", "Strong"},
                     new String[] {"0.06", "0.12", "0.22"}),
+            new GraphicsSetting("Aim assist snap",
+                    "When you start aiming, the crosshair snaps onto the enemy nearest to it "
+                            + "(like GTA V). With Aim assist on",
+                    new String[] {"gta4_aim_assist_snap"},
+                    new String[] {"Default", "On", "Off"},
+                    new String[] {"true", "false"}),
             new GraphicsSetting("Button prompts",
                     "Which controller's buttons the game shows. Auto follows the controller "
                             + "connected at start",
