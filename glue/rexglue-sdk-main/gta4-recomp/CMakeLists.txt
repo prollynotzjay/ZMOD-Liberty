@@ -23,6 +23,7 @@ set(GTA4_APP_SOURCES
     src/gta4_aspect_hooks.cpp
     src/gta4_quicksave_hooks.cpp
     src/gta4_quick_throw.cpp
+    src/gta4_aim_assist.cpp
     src/gta4_health_regen.cpp
     src/gta4_hold_sprint.cpp
     src/gta4_gameplay_input.cpp

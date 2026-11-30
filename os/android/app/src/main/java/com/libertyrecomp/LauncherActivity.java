@@ -655,6 +655,17 @@ public class LauncherActivity extends Activity {
                     new String[] {"gta4_quick_throw"},
                     new String[] {"Default", "Off", "D-pad down", "D-pad up", "LB", "RB"},
                     new String[] {"off", "dpad_down", "dpad_up", "lb", "rb"}),
+            new GraphicsSetting("Aim assist",
+                    "Free aim on foot: aiming slows near an enemy and the crosshair is pulled "
+                            + "onto them. The game's own lock-on is unchanged",
+                    new String[] {"gta4_aim_assist"},
+                    new String[] {"Default", "Off", "On"},
+                    new String[] {"false", "true"}),
+            new GraphicsSetting("Aim assist strength",
+                    "How hard the crosshair is pulled onto a target (with Aim assist on)",
+                    new String[] {"gta4_aim_assist_strength"},
+                    new String[] {"Default", "Light", "Medium", "Strong"},
+                    new String[] {"0.06", "0.12", "0.22"}),
             new GraphicsSetting("Button prompts",
                     "Which controller's buttons the game shows. Auto follows the controller "
                             + "connected at start",
