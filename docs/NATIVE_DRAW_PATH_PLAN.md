@@ -498,3 +498,41 @@ Two more lines give the 24 most-changed vertex and pixel registers, i.e. the
 per-instance registers (matrices, fade, tint) a cached draw would patch. A
 high replayable share in the shadow (21) and G-buffer phases is what steps 4
 and 6 of the build list rely on.
+
+## Run 28 (build 896a087, both reflection intervals 0)
+
+~25-29 FPS, 1% low ~14 FPS.
+
+**Material evaluations: ~280-300 ms of every render-thread second.** This is the time level B at the material level would remove.
+
+| Phase | Kind | Calls/s | ms/s | µs/call | State commands per draw |
+|---|---|---|---|---|---|
+| G-buffer (31) | rigid | 12,000 | 150 | 12.5 | ~3.8 |
+| G-buffer (31) | posed | 630-770 | 16 | 20-25 | ~8 |
+| Environment reflection (19) | rigid | 4,700 | 55 | 11.8 | ~3 |
+| Draw-scene (15) | rigid | 2,200 | 33 | 14.9 | ~4.2 |
+| Sun and lamp shadows (21) | rigid | 800 | 12 | 14.9 | ~3.4 |
+| Sun and lamp shadows (21) | posed | 150-335 | 4-7 | 20-25 | ~5-7 |
+| Water reflection (17) | rigid | 620 | 8 | 12.3 | ~3.2 |
+
+- Most shadow casters go through the override path (`sub_828CC1A0`), not through material evaluations. That is where mode 5 batches.
+- A material call is ~12.5 µs. About 5.3 µs of that is the draw's capture and ~1.5 µs is its ~4 state commands, so the game's own shader setup is the other ~5.7 µs. Level B at this point removes all three.
+- Distinct (material, model, mesh) keys are few: 251 in the G-buffer over 10 s, each called ~480 times. A per-mesh cache would stay small.
+
+**Capture per draw:** 5.3-5.9 µs.
+- validate 3.5-3.8 µs: constants 0.85, fixed state and targets 0.4, buffers 0.85-1.0, textures 0.8;
+- protection 0.75 µs: collect 0.25, queue 0.5;
+- lock wait ~25 ms/s.
+
+**The replay census as built was not usable**, for two reasons:
+- Its key did not include the phase, so a mesh drawn in several phases was compared against itself in another phase.
+- It counted per-frame globals (view matrices, time) as per-mesh changes. The same ~24 registers changed in every comparison, and "replayable" was 0% everywhere.
+
+Fixed in the next build: the key includes the phase, a register counts as "set for the draw" only when it also differs from the previous draw, and the changed fixed-state bytes are logged.
+
+**The reflection skip never matched.**
+- With both intervals at 0, phases 17 and 19 still cost ~63 ms/s of material evaluations.
+- Their render targets are not the registered reflection surfaces; that's probably why.
+- The 48-line diagnostic was used up before the log's first rotated file.
+
+Fixed in the next build: the skip goes by the executing list's retail phase (17 = water, 19 = environment), which the draw-list hook now always decodes. The diagnostics log every 10 s.

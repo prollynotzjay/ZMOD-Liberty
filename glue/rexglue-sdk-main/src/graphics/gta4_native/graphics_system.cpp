@@ -4985,9 +4985,12 @@ void Gta4NativeGraphicsSystem::SampleReplayCensus(const NativeCommand& native_co
     census.occurrences.clear();
     census.occurrences_frame = frame;
   }
+  const uint32_t phase_index = std::min<uint32_t>(CurrentRetailPhase(), 40);
+  // Keyed per phase too: a mesh drawn in several phases (shadow facets, the
+  // G-buffer, reflections) is a different draw in each.
+  draw_key ^= uint64_t{phase_index + 1} * 0xD6E8FEB86659FD93ull;
   const uint32_t ordinal = census.occurrences[draw_key]++;
   const uint64_t key = draw_key ^ (uint64_t{ordinal} * 0x165667B19E3779F9ull);
-  const uint32_t phase_index = std::min<uint32_t>(CurrentRetailPhase(), 40);
   ProducerReplayPhase& phase = census.phases[phase_index];
   ++phase.samples;
   if (native_command.used_texture_mask) ++phase.textured;
@@ -5009,18 +5012,24 @@ void Gta4NativeGraphicsSystem::SampleReplayCensus(const NativeCommand& native_co
   current.pixel_shader = census.pixel_shader;
   current.vertex_buffer = native_command.vertex_buffers[0].get();
   current.fixed_state = native_command.captured_fixed_function_state_hash;
+  current.fixed = native_command.fixed_function_state;
   uint64_t textures = native_command.used_texture_mask;
+  uint64_t guest_textures = native_command.used_texture_mask;
   for (uint32_t stage = 0; stage < kTextureStageCount; ++stage) {
-    if (native_command.used_texture_mask & (1u << stage))
-      textures = (textures ^ uint64_t(uintptr_t(native_command.textures[stage].get()))) *
-                 0x100000001B3ull;
+    if (!(native_command.used_texture_mask & (1u << stage))) continue;
+    textures = (textures ^ uint64_t(uintptr_t(native_command.textures[stage].get()))) *
+               0x100000001B3ull;
+    guest_textures ^= XXH3_64bits_withSeed(&native_command.texture_fetches[stage],
+                                           sizeof(native_command.texture_fetches[stage]), stage);
   }
   current.textures = textures;
+  current.guest_textures = guest_textures;
   registers(device_state.subspan(kVertexConstantsOffset, kVertexConstantsSize),
             current.vertex_registers);
   registers(device_state.subspan(kPixelConstantsOffset, kPixelConstantsSize),
             current.pixel_registers);
 
+  const bool have_previous = census.previous_frame == frame;
   auto found = census.records.find(key);
   if (found != census.records.end() && found->second.frame != frame) {
     const ProducerReplayRecord& last = found->second;
@@ -5030,19 +5039,34 @@ void Gta4NativeGraphicsSystem::SampleReplayCensus(const NativeCommand& native_co
     const bool same_textures = last.textures == current.textures;
     const bool fixed = last.fixed_state == current.fixed_state;
     const bool buffer = last.vertex_buffer == current.vertex_buffer;
-    uint32_t vertex_changed = 0, pixel_changed = 0;
+    uint32_t vertex_changed = 0, pixel_changed = 0, vertex_own = 0, pixel_own = 0;
     for (size_t index = 0; index < current.vertex_registers.size(); ++index) {
-      if (current.vertex_registers[index] != last.vertex_registers[index]) {
-        ++vertex_changed;
-        ++census.vertex_changes[index];
-      }
+      if (current.vertex_registers[index] == last.vertex_registers[index]) continue;
+      ++vertex_changed;
+      if (have_previous && current.vertex_registers[index] == census.previous_vertex[index])
+        continue;  // carried over from the previous draw: a per-frame global
+      ++vertex_own;
+      ++census.vertex_changes[index];
     }
     for (size_t index = 0; index < current.pixel_registers.size(); ++index) {
-      if (current.pixel_registers[index] != last.pixel_registers[index]) {
-        ++pixel_changed;
-        ++census.pixel_changes[index];
-      }
+      if (current.pixel_registers[index] == last.pixel_registers[index]) continue;
+      ++pixel_changed;
+      if (have_previous && current.pixel_registers[index] == census.previous_pixel[index])
+        continue;
+      ++pixel_own;
+      ++census.pixel_changes[index];
     }
+    if (last.fixed_state != current.fixed_state) {
+      std::array<uint32_t, sizeof(NativeFixedFunctionState) / 4> a{}, b{};
+      std::memcpy(a.data(), &last.fixed, a.size() * 4);
+      std::memcpy(b.data(), &current.fixed, b.size() * 4);
+      for (size_t word = 0; word < a.size(); ++word)
+        if (a[word] != b[word]) ++census.fixed_word_changes[word];
+    }
+    phase.same_guest_textures += last.guest_textures == current.guest_textures;
+    phase.vertex_own += vertex_own;
+    phase.pixel_own += pixel_own;
+    phase.pixel_own_same += pixel_own == 0;
     phase.same_shaders += shaders;
     phase.same_textures += same_textures;
     phase.same_fixed += fixed;
@@ -5052,9 +5076,14 @@ void Gta4NativeGraphicsSystem::SampleReplayCensus(const NativeCommand& native_co
     phase.pixel_changed += pixel_changed;
     // Replayable from a cache: same programs, textures, state and mesh, with
     // at most a few registers (the matrices, fade or tint) patched per draw.
-    phase.replayable += shaders && same_textures && fixed && buffer && vertex_changed <= 16 &&
-                        pixel_changed <= 4;
+    // (Per-frame globals are uploaded once a frame either way, so only the
+    // registers set for this draw count against it.)
+    phase.replayable += shaders && same_textures && fixed && buffer && vertex_own <= 16 &&
+                        pixel_own <= 4;
   }
+  census.previous_frame = frame;
+  census.previous_vertex = current.vertex_registers;
+  census.previous_pixel = current.pixel_registers;
   if (census.records.size() > 12288) census.records.clear();
   census.records[key] = current;
 
@@ -5069,16 +5098,18 @@ void Gta4NativeGraphicsSystem::SampleReplayCensus(const NativeCommand& native_co
   for (uint32_t index = 0; index < census.phases.size(); ++index) {
     ProducerReplayPhase& p = census.phases[index];
     if (!p.samples) continue;
+    const auto per = [&](uint64_t value) { return p.seen ? double(value) / double(p.seen) : 0.0; };
     REXLOG_INFO("gta4-native-replay-census: phase={} sampled-draws={} textured={:.0f}% "
                 "shader-pairs={} seen-before={:.0f}% | of seen: same shaders={:.0f}% "
-                "textures={:.0f}% fixed-state={:.0f}% vertex-buffer={:.0f}% ps-constants={:.0f}% "
-                "| changed registers/draw vs={:.1f} ps={:.1f} | replayable={:.0f}%",
+                "textures={:.0f}% (guest {:.0f}%) fixed-state={:.0f}% vertex-buffer={:.0f}% "
+                "ps-constants={:.0f}% (own {:.0f}%) | changed registers/draw vs={:.1f} ps={:.1f}, "
+                "set for the draw vs={:.1f} ps={:.1f} | replayable={:.0f}%",
                 index == 40 ? -1 : int(index), p.samples, percent(p.textured, p.samples),
                 p.shader_pairs.size(), percent(p.seen, p.samples), percent(p.same_shaders, p.seen),
-                percent(p.same_textures, p.seen), percent(p.same_fixed, p.seen),
-                percent(p.same_vertex_buffer, p.seen), percent(p.pixel_same, p.seen),
-                p.seen ? double(p.vertex_changed) / double(p.seen) : 0.0,
-                p.seen ? double(p.pixel_changed) / double(p.seen) : 0.0,
+                percent(p.same_textures, p.seen), percent(p.same_guest_textures, p.seen),
+                percent(p.same_fixed, p.seen), percent(p.same_vertex_buffer, p.seen),
+                percent(p.pixel_same, p.seen), percent(p.pixel_own_same, p.seen),
+                per(p.vertex_changed), per(p.pixel_changed), per(p.vertex_own), per(p.pixel_own),
                 percent(p.replayable, p.seen));
     p = {};
   }
@@ -5092,10 +5123,19 @@ void Gta4NativeGraphicsSystem::SampleReplayCensus(const NativeCommand& native_co
     for (const auto& [count, index] : order) line += fmt::format(" c{}:{}", index, count);
     REXLOG_INFO("gta4-native-replay-census: most-changed {} registers:{}", name, line);
   };
-  top(census.vertex_changes, "vs");
-  top(census.pixel_changes, "ps");
+  top(census.vertex_changes, "vs (set per draw)");
+  top(census.pixel_changes, "ps (set per draw)");
+  {
+    std::string line;
+    for (size_t word = 0; word < census.fixed_word_changes.size(); ++word)
+      if (census.fixed_word_changes[word])
+        line += fmt::format(" +{}:{}", word * 4, census.fixed_word_changes[word]);
+    REXLOG_INFO("gta4-native-replay-census: fixed-state bytes that changed (of {}):{}",
+                sizeof(NativeFixedFunctionState), line);
+  }
   census.vertex_changes = {};
   census.pixel_changes = {};
+  census.fixed_word_changes = {};
 }
 
 bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_t command_size,

@@ -2079,14 +2079,18 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     uint32_t frame = 0;
     uint32_t vertex_shader = 0, pixel_shader = 0;
     const void* vertex_buffer = nullptr;
-    uint64_t textures = 0, fixed_state = 0;
+    uint64_t textures = 0, guest_textures = 0, fixed_state = 0;
+    NativeFixedFunctionState fixed{};
     std::array<uint32_t, 256> vertex_registers{};
     std::array<uint32_t, 224> pixel_registers{};
   };
   struct ProducerReplayPhase {
     uint64_t samples = 0, seen = 0, same_shaders = 0, same_textures = 0, same_fixed = 0;
     uint64_t same_vertex_buffer = 0, pixel_same = 0, vertex_changed = 0, pixel_changed = 0;
-    uint64_t replayable = 0, textured = 0;
+    uint64_t replayable = 0, textured = 0, same_guest_textures = 0;
+    // Changed since the last sample and also unlike the previous draw: set for
+    // this draw (per instance or per material), not a per-frame global.
+    uint64_t vertex_own = 0, pixel_own = 0, pixel_own_same = 0;
     std::unordered_map<uint64_t, uint32_t> shader_pairs;
   };
   struct ProducerReplayCensus {
@@ -2098,6 +2102,14 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     std::array<ProducerReplayPhase, 41> phases{};
     std::array<uint64_t, 256> vertex_changes{};
     std::array<uint64_t, 224> pixel_changes{};
+    // The previous sampled draw's registers (same frame), to tell per-frame
+    // globals from registers set per draw.
+    uint32_t previous_frame = UINT32_MAX;
+    std::array<uint32_t, 256> previous_vertex{};
+    std::array<uint32_t, 224> previous_pixel{};
+    // Fixed-state words (4-byte offsets into NativeFixedFunctionState) that
+    // differ when the fixed-state hash does.
+    std::array<uint64_t, sizeof(NativeFixedFunctionState) / 4> fixed_word_changes{};
   };
   ProducerReplayCensus producer_replay_census_;  // command_capture_mutex_
   void SampleReplayCensus(const NativeCommand& native_command, std::span<const uint8_t> device_state,

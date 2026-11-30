@@ -3472,34 +3472,55 @@ Mode SurfaceMode(uint32_t handle) {
   return Mode::kNone;
 }
 
-// Diagnostics (gta4-reflection-skip lines): draws checked and matched, and a
-// sample of the targets draws were made into, against the registered surfaces.
-std::atomic<uint64_t> checks{0}, matches{0};
+// The reflection phases themselves (run 28: their targets never matched the
+// registered surfaces, so the surface test alone skipped nothing): 17 is the
+// water reflection, 19 the environment (vehicle) reflection.
+Mode PhaseMode() {
+  const uint32_t phase = rex::graphics::gta4_native::CurrentRetailPhase();
+  if (phase == 17) return FamilyMode(uint32_t(ReflectionFamily::kWater));
+  if (phase == 19) return FamilyMode(uint32_t(ReflectionFamily::kEnvironment));
+  return Mode::kNone;
+}
+
+// Diagnostics (gta4-reflection-skip lines, every 10 s): draws checked and
+// matched (by phase, by surface), and the targets of the last draw checked
+// against the registered surfaces.
+std::atomic<uint64_t> checks{0}, matches{0}, phase_matches{0};
 
 void LogDiagnostics(uint8_t* base, uint32_t device) {
   const uint64_t count = checks.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (count != 1 && (count & 0xFFFF)) return;
-  static std::atomic<uint32_t> logged{0};
-  if (logged.fetch_add(1, std::memory_order_relaxed) >= 48) return;
+  if (count & 0xFF) return;
+  static std::atomic<uint64_t> last_log{0};
+  const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+  const uint64_t frequency = rex::chrono::Clock::QueryHostTickFrequency();
+  uint64_t previous = last_log.load(std::memory_order_relaxed);
+  if (previous && now - previous < frequency * 10) return;
+  if (!last_log.compare_exchange_strong(previous, now)) return;
   std::string registered;
   for (const Slot& slot : slots) {
     const uint32_t handle = slot.handle.load(std::memory_order_relaxed);
     if (handle)
       registered += fmt::format(" {}:{:08X}", slot.family.load(std::memory_order_relaxed), handle);
   }
-  REXLOG_INFO("gta4-reflection-skip: checks={} matches={} dropped={} frame={} device={:08X} "
-              "rt={:08X},{:08X},{:08X},{:08X} depth={:08X} registered{}",
-              count, matches.load(std::memory_order_relaxed),
+  REXLOG_INFO("gta4-reflection-skip: checks={} phase-matches={} surface-matches={} dropped={} "
+              "frame={} phase={} device={:08X} rt={:08X},{:08X},{:08X},{:08X} depth={:08X} "
+              "registered{}",
+              count, phase_matches.load(std::memory_order_relaxed),
+              matches.load(std::memory_order_relaxed),
               dropped.load(std::memory_order_relaxed), frame.load(std::memory_order_relaxed),
-              device, LoadU32(base, device + 12432), LoadU32(base, device + 12436),
+              int(rex::graphics::gta4_native::CurrentRetailPhase()), device,
+              LoadU32(base, device + 12432), LoadU32(base, device + 12436),
               LoadU32(base, device + 12440), LoadU32(base, device + 12444),
               LoadU32(base, device + 12448), registered);
 }
 
 // The device's colour targets and depth surface (as SkipShadowCapture reads them).
 Mode DeviceMode(uint8_t* base, uint32_t device) {
-  if (!base || !device) return Mode::kNone;
+  const Mode by_phase = PhaseMode();
+  if (by_phase != Mode::kNone) phase_matches.fetch_add(1, std::memory_order_relaxed);
+  if (!base || !device) return by_phase;
   LogDiagnostics(base, device);
+  if (by_phase != Mode::kNone) return by_phase;
   for (uint32_t index = 0; index < 4; ++index) {
     const Mode color = SurfaceMode(LoadU32(base, device + 12432 + index * 4));
     if (color != Mode::kNone) {
@@ -3527,7 +3548,7 @@ bool Drop(const Command& command) {
     if (DeviceMode(guest_base.load(std::memory_order_relaxed), command.device) != Mode::kAll)
       return false;
   } else if constexpr (std::is_same_v<Command, ResolveCommand>) {
-    if (SurfaceMode(command.source.handle) != Mode::kAll) return false;
+    if (PhaseMode() != Mode::kAll && SurfaceMode(command.source.handle) != Mode::kAll) return false;
   } else {
     return false;
   }

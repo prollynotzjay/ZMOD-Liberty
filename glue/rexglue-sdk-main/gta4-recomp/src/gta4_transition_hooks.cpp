@@ -375,14 +375,22 @@ extern "C" void sub_821BB2D0(PPCContext& ctx, uint8_t* base) {
       (generation << 32) | rex::thread::current_thread_system_id());
 
   const uint32_t census_previous_phase = census::current_phase;
+  // The list's retail phase, always (a few guest reads): the reflection skip
+  // and the capture's replay census go by it.
   uint32_t& shared_phase = rex::graphics::gta4_native::CurrentRetailPhase();
   const uint32_t shared_previous_phase = shared_phase;
-  if (census_enabled) census::current_phase = shared_phase = census_list.phase;
-  __imp__sub_821BB2D0(ctx, base);
-  if (census_enabled) {
-    census::current_phase = census_previous_phase;
-    shared_phase = shared_previous_phase;
+  uint32_t list_phase = census_list.phase;
+  if (!census_enabled) {
+    const auto origin = rex::graphics::gta4_native::DecodeExecutedGpuDrawList(
+        argument3, argument4, argument5, argument6, ctx.r13.u32,
+        [base](uint32_t address) { return ReadGuestWordChecked(base, address); });
+    list_phase = origin.attributed() ? origin.retail_phase : UINT32_MAX;
   }
+  shared_phase = list_phase;
+  if (census_enabled) census::current_phase = census_list.phase;
+  __imp__sub_821BB2D0(ctx, base);
+  shared_phase = shared_previous_phase;
+  if (census_enabled) census::current_phase = census_previous_phase;
 
   const uint64_t elapsed =
       rex::chrono::Clock::QueryHostTickCount() - begin_tick;
