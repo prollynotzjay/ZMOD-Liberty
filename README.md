@@ -2,7 +2,9 @@
     <img src="docs/android/images/banner_zmod_liberty.png" alt="ZMOD Liberty" width="700"/>
 </p>
 
-# ZMOD Liberty (Alpha)
+# ZMOD Liberty (Alpha) *HIATUS*
+taking a break this December and probably January since i also have a life outside of this, and I want to enjoy spending time with my family and friends XD
+
 
 *Formerly LibertyRecompAndroid — Mali Edition.*
 
